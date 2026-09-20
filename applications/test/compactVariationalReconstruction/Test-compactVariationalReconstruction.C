@@ -279,6 +279,33 @@ int main(int argc, char *argv[])
         dict
     );
 
+    const vectorField halfWidthsBeforeClear(reconstruction.halfWidths());
+    const vectorField momentsBeforeClear(reconstruction.normalisedMoments());
+    reconstruction.clear();
+    scalar geometryRefreshError = 0.0;
+    forAll(halfWidthsBeforeClear, cellI)
+    {
+        geometryRefreshError = max
+        (
+            geometryRefreshError,
+            mag
+            (
+                reconstruction.halfWidths()[cellI]
+              - halfWidthsBeforeClear[cellI]
+            )
+        );
+        geometryRefreshError = max
+        (
+            geometryRefreshError,
+            mag
+            (
+                reconstruction.normalisedMoments()[cellI]
+              - momentsBeforeClear[cellI]
+            )
+        );
+    }
+    Info<< "geometry cache refresh error = " << geometryRefreshError << nl;
+
     if
     (
         reconstruction.quadrature().cellOrder() != 2
@@ -472,6 +499,7 @@ int main(int argc, char *argv[])
     if
     (
         constantResidual > exactTolerance
+     || geometryRefreshError > exactTolerance
      || linearResidual > exactTolerance
      || quadraticResidual > exactTolerance
      || orientationResidual > exactTolerance

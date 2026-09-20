@@ -29,6 +29,11 @@ Description
     Least-squares stencil and field-reconstruction operations deliberately
     fail: they have no meaning for independently stored reconstruction state.
 
+    The coefficient fields are not currently read or written for restart.
+    A restarted compactVariational calculation therefore starts those
+    algebraic unknowns from zero and is not yet a consistent coefficient
+    restart.
+
 \*---------------------------------------------------------------------------*/
 
 #ifndef compactVariationalReconstruction_H
@@ -77,10 +82,10 @@ private:
     mutable fvMeshQuadrature variationalQuadrature_;
 
     //- Per-cell (Delta_x, Delta_y, 0)
-    vectorField halfWidths_;
+    mutable vectorField halfWidths_;
 
     //- Per-cell (m20, m11, m02)
-    vectorField normalisedMoments_;
+    mutable vectorField normalisedMoments_;
 
     //- Never constructed: return targets after deliberate NotImplemented
     mutable autoPtr<leastSquaresStencil> unusedStencilPtr_;
@@ -88,7 +93,7 @@ private:
     mutable autoPtr<List<CompactListList<vector>>> unusedFaceCoeffsPtr_;
 
     //- Calculate cell half-widths and normalised second moments
-    void calculateCellGeometry();
+    void calculateCellGeometry() const;
 
     //- Check coefficient/state sizes
     void checkState

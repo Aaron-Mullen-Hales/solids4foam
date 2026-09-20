@@ -51,8 +51,11 @@ label compactVariationalReconstruction::nNonConstantMonomials
 }
 
 
-void compactVariationalReconstruction::calculateCellGeometry()
+void compactVariationalReconstruction::calculateCellGeometry() const
 {
+    halfWidths_.setSize(mesh_.nCells());
+    normalisedMoments_.setSize(mesh_.nCells());
+
     const pointField& points = mesh_.points();
     const cellList& cells = mesh_.cells();
     const List<symmTensor>& physicalMoments =
@@ -704,6 +707,7 @@ void compactVariationalReconstruction::clear() const
     mechanicsQuadrature_.clear();
     variationalQuadrature_.clear();
     clearFaceCentreValueCoeffs();
+    calculateCellGeometry();
 }
 
 

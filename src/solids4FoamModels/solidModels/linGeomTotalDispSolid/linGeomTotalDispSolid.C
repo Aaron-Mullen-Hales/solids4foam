@@ -860,7 +860,7 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         solidModelDict().lookupOrDefault<Switch>
         (
             "reportCompactResidualNorms",
-            true
+            false
         )
     ),
     blockSize_
