@@ -95,10 +95,11 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
     const labelUList& owner = mesh().owner();
     const labelUList& neighbour = mesh().neighbour();
     const vectorField& centres = mesh().C();
-    const vectorField& faceAreas = mesh().Sf();
-    const scalarField& magFaceAreas = mesh().magSf();
+    const vectorField& faceCentres = mesh().faceCentres();
+    const vectorField& faceAreas = mesh().faceAreas();
     const label nD = 2;
-    const label nCoeff = reconstruction.nQuadraticCoefficients;
+    const label nCoeff = reconstruction.nCoefficients();
+    const label nRows = reconstruction.polynomialOrder() + 1;
     const scalar rowScale = compactERef_/compactFRef_;
 
     auto insertBlock =
@@ -150,7 +151,7 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
         const label cellP = owner[faceI];
         const label cellN = neighbour[faceI];
         const scalar d = mag(centres[cellN] - centres[cellP]);
-        const vector n = faceAreas[faceI]/magFaceAreas[faceI];
+        const vector n = faceAreas[faceI]/mag(faceAreas[faceI]);
         List<scalar> APP(nCoeff*nCoeff, 0.0);
         List<scalar> APN(nCoeff*nCoeff, 0.0);
         List<scalar> ANP(nCoeff*nCoeff, 0.0);
@@ -169,30 +170,20 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
                 for (label colCoeff = 0; colCoeff < nCoeff; ++colCoeff)
                 {
                     const label index = rowCoeff*nCoeff + colCoeff;
-                    const scalar pp =
-                        rowsP.value[rowCoeff]*rowsP.value[colCoeff]
-                      + rowsP.normalGradient[rowCoeff]
-                       *rowsP.normalGradient[colCoeff]
-                      + rowsP.normalHessian[rowCoeff]
-                       *rowsP.normalHessian[colCoeff];
-                    const scalar pn =
-                        rowsP.value[rowCoeff]*rowsN.value[colCoeff]
-                      + rowsP.normalGradient[rowCoeff]
-                       *rowsN.normalGradient[colCoeff]
-                      + rowsP.normalHessian[rowCoeff]
-                       *rowsN.normalHessian[colCoeff];
-                    const scalar np =
-                        rowsN.value[rowCoeff]*rowsP.value[colCoeff]
-                      + rowsN.normalGradient[rowCoeff]
-                       *rowsP.normalGradient[colCoeff]
-                      + rowsN.normalHessian[rowCoeff]
-                       *rowsP.normalHessian[colCoeff];
-                    const scalar nn =
-                        rowsN.value[rowCoeff]*rowsN.value[colCoeff]
-                      + rowsN.normalGradient[rowCoeff]
-                       *rowsN.normalGradient[colCoeff]
-                      + rowsN.normalHessian[rowCoeff]
-                       *rowsN.normalHessian[colCoeff];
+                    scalar pp = 0.0;
+                    scalar pn = 0.0;
+                    scalar np = 0.0;
+                    scalar nn = 0.0;
+
+                    // Sum over the value row and the p weighted
+                    // normal-derivative rows of the Wang functional
+                    for (label r = 0; r < nRows; ++r)
+                    {
+                        pp += rowsP.row[r][rowCoeff]*rowsP.row[r][colCoeff];
+                        pn += rowsP.row[r][rowCoeff]*rowsN.row[r][colCoeff];
+                        np += rowsN.row[r][rowCoeff]*rowsP.row[r][colCoeff];
+                        nn += rowsN.row[r][rowCoeff]*rowsN.row[r][colCoeff];
+                    }
 
                     APP[index] += scale*pp;
                     APN[index] -= scale*pn;
@@ -238,20 +229,13 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
         {
             const label faceI = patch.start() + patchFaceI;
             const label cellP = faceCells[patchFaceI];
-            const scalar d = mag(mesh().Cf()[faceI] - centres[cellP]);
+            const scalar d = mag(faceCentres[faceI] - centres[cellP]);
             List<scalar> APP(nCoeff*nCoeff, 0.0);
 
             forAll(points[faceI], qI)
             {
-                const FixedList
-                <
-                    scalar,
-                    compactVariationalReconstruction::nQuadraticCoefficients
-                > phi = reconstruction.basisValues
-                (
-                    cellP,
-                    points[faceI][qI]
-                );
+                const compactVariationalReconstruction::basisList phi =
+                    reconstruction.basisValues(cellP, points[faceI][qI]);
                 const scalar scale = weights[faceI][qI]/d;
 
                 for (label rowCoeff = 0; rowCoeff < nCoeff; ++rowCoeff)
@@ -841,9 +825,7 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
     ),
     compactCoefficients_
     (
-        compactVariational_
-      ? compactVariationalReconstruction::nNonConstantMonomials(2, 2)
-      : 0
+        compactVariational_ ? compactReconstruction().nCoefficients() : 0
     ),
     compactERef_(gAverage(impK_.primitiveField())),
     compactURef_
@@ -866,11 +848,7 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
     blockSize_
     (
         compactVariational_
-      ? 2
-       *(
-            compactVariationalReconstruction::nNonConstantMonomials(2, 2)
-          + 1
-        )
+      ? 2*(compactReconstruction().nCoefficients() + 1)
       : solvePressure()
       ? label(solidModel::twoD() ? 3 : 4)
       : label(solidModel::twoD() ? 2 : 3)
@@ -934,15 +912,42 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         const compactVariationalReconstruction& reconstruction =
             compactReconstruction();
 
+        // Report the rules actually selected by fvMeshQuadrature: the
+        // point count of the first face with quadrature points
+        label mechanicsFacePoints = 0;
+        label variationalFacePoints = 0;
+        {
+            const CompactListList<point>& mechanicsPoints =
+                reconstruction.quadrature().faceQuadPoints();
+            const CompactListList<point>& variationalPoints =
+                reconstruction.variationalQuadrature().faceQuadPoints();
+
+            forAll(mechanicsPoints, faceI)
+            {
+                if (mechanicsPoints[faceI].size())
+                {
+                    mechanicsFacePoints = mechanicsPoints[faceI].size();
+                    variationalFacePoints = variationalPoints[faceI].size();
+                    break;
+                }
+            }
+        }
+
         Info<< "Compact variational algebraic cell block:" << nl
-            << "    [Dx Dy a1x a1y a2x a2y a3x a3y a4x a4y a5x a5y]"
-            << nl
+            << "    [Dx Dy a1x a1y ... a" << reconstruction.nCoefficients()
+            << "x a" << reconstruction.nCoefficients() << "y]" << nl
+            << "    polynomialOrder = " << reconstruction.polynomialOrder()
+            << ", coefficients per component = "
+            << reconstruction.nCoefficients() << nl
             << "    blockSize = " << blockSize_ << nl
             << "    mechanics quadrature (cell, face) = ("
             << reconstruction.quadrature().cellOrder() << ", "
             << reconstruction.quadrature().faceOrder() << ")" << nl
             << "    variational face quadrature order = "
             << reconstruction.variationalQuadrature().faceOrder() << nl
+            << "    Gauss points per non-empty face (mechanics, "
+            << "variational) = (" << mechanicsFacePoints << ", "
+            << variationalFacePoints << ")" << nl
             << "    E_ref = " << compactERef_ << nl
             << "    U_ref = " << compactURef_ << nl
             << "    F_ref = " << compactFRef_ << endl;
