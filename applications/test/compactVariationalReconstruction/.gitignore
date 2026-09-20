@@ -1,3 +1,4 @@
 /case/constant/polyMesh/
 /case/log.*
+/case/A_rec_p*.txt
 /log.*
