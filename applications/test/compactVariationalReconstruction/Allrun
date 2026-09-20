@@ -1,7 +1,10 @@
 #!/bin/sh
 cd "${0%/*}" || exit 1
 
-. "$WM_PROJECT_DIR/bin/tools/RunFunctions"
+if [ "$(uname -s)" = Darwin ]
+then
+    export DYLD_LIBRARY_PATH="${FOAM_LIBBIN}:${FOAM_MODULE_LIBBIN}:${FOAM_USER_LIBBIN}:${DYLD_LIBRARY_PATH:-}"
+fi
 
-runApplication -case case blockMesh
-runApplication -case case Test-compactVariationalReconstruction
+blockMesh -case case > case/log.blockMesh 2>&1
+Test-compactVariationalReconstruction -case case > case/log.test 2>&1

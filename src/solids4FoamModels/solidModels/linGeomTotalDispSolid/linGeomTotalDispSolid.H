@@ -43,6 +43,7 @@ SourceFiles
 #include "uniformDimensionedFields.H"
 #include "foamPetscSnesHelper.H"
 #include "hofvc.H"
+#include "compactVariationalReconstruction.H"
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -90,6 +91,24 @@ class linGeomTotalDispSolid
         //- Predict new time-step fields using the velocity field
         const Switch predictor_;
 
+        //- Use the monolithic compact variational displacement state
+        const bool compactVariational_;
+
+        //- Five vector coefficient fields for the p=2 algebraic state
+        List<vectorField> compactCoefficients_;
+
+        //- Fixed reconstruction-to-mechanics stiffness scale
+        const scalar compactERef_;
+
+        //- Fixed characteristic displacement scale
+        const scalar compactURef_;
+
+        //- Fixed force scale used for both residual blocks
+        const scalar compactFRef_;
+
+        //- Print mechanics and reconstruction block norms
+        const Switch reportCompactResidualNorms_;
+
         //- Number of unknowns per cell, used by PETSc SNES solver
         const label blockSize_;
 
@@ -101,6 +120,17 @@ class linGeomTotalDispSolid
         //- Predict the fields for the next time-step based on the
         //  previous time-steps
         void predict();
+
+        //- Return the selected compact variational reconstruction
+        const compactVariationalReconstruction& compactReconstruction() const;
+
+#ifdef USE_PETSC
+        //- Copy compact coefficient state from a PETSc solution vector
+        void extractCompactCoefficients(const Vec x);
+
+        //- Insert exact scaled A_rec in the coefficient diagonal block
+        label insertCompactCoefficientJacobian(Mat jac) const;
+#endif
 
         //- Enforce traction boundary conditions on the provided traction field
         void enforceTractionBoundaries

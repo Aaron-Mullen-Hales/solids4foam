@@ -27,6 +27,8 @@ License
 #include "symmetryFvPatchFields.H"
 #include "compatibilityFunctions.H"
 #include "hofvm.H"
+#include "fixedDisplacementFvPatchVectorField.H"
+#include "petscErrorHandling.H"
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -46,6 +48,229 @@ addToRunTimeSelectionTable(solidModel, linGeomTotalDispSolid, dictionary);
 
 
 // * * * * * * * * * * *  Private Member Functions * * * * * * * * * * * * * //
+
+const compactVariationalReconstruction&
+linGeomTotalDispSolid::compactReconstruction() const
+{
+    const leastSquaresScheme& reconstruction = displacementLeastSquares();
+
+    if (!isA<compactVariationalReconstruction>(reconstruction))
+    {
+        FatalErrorInFunction
+            << "Expected reconstruction type "
+            << compactVariationalReconstruction::typeName << ", found "
+            << reconstruction.type() << abort(FatalError);
+    }
+
+    return refCast<const compactVariationalReconstruction>(reconstruction);
+}
+
+
+#ifdef USE_PETSC
+void linGeomTotalDispSolid::extractCompactCoefficients(const Vec x)
+{
+    const label nD = 2;
+
+    forAll(compactCoefficients_, coeffI)
+    {
+        foamPetscSnesHelper::ExtractFieldComponents<vector>
+        (
+            x,
+            compactCoefficients_[coeffI],
+            nD*(coeffI + 1),
+            makeList<label>({0, 1})
+        );
+    }
+}
+
+
+label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
+{
+    const compactVariationalReconstruction& reconstruction =
+        compactReconstruction();
+    const CompactListList<point>& points =
+        reconstruction.variationalQuadrature().faceQuadPoints();
+    const CompactListList<scalar>& weights =
+        reconstruction.variationalQuadrature().faceQuadWeights();
+    const labelUList& owner = mesh().owner();
+    const labelUList& neighbour = mesh().neighbour();
+    const vectorField& centres = mesh().C();
+    const vectorField& faceAreas = mesh().Sf();
+    const scalarField& magFaceAreas = mesh().magSf();
+    const label nD = 2;
+    const label nCoeff = reconstruction.nQuadraticCoefficients;
+    const scalar rowScale = compactERef_/compactFRef_;
+
+    auto insertBlock =
+    [this, jac, nCoeff, rowScale]
+    (
+        const label rowCell,
+        const label colCell,
+        const List<scalar>& coefficientBlock
+    )
+    {
+        List<PetscScalar> values(blockSize_*blockSize_, 0.0);
+
+        for (label rowCoeff = 0; rowCoeff < nCoeff; ++rowCoeff)
+        {
+            for (label colCoeff = 0; colCoeff < nCoeff; ++colCoeff)
+            {
+                const scalar coefficient =
+                    rowScale
+                   *coefficientBlock[rowCoeff*nCoeff + colCoeff];
+
+                for (label component = 0; component < nD; ++component)
+                {
+                    const label row = nD*(rowCoeff + 1) + component;
+                    const label col = nD*(colCoeff + 1) + component;
+                    values[row*blockSize_ + col] = coefficient;
+                }
+            }
+        }
+
+        const PetscInt globalRow = globalCells().toGlobal(rowCell);
+        const PetscInt globalCol = globalCells().toGlobal(colCell);
+        AssertPETSc
+        (
+            MatSetValuesBlocked
+            (
+                jac,
+                1,
+                &globalRow,
+                1,
+                &globalCol,
+                values.cdata(),
+                ADD_VALUES
+            )
+        );
+    };
+
+    for (label faceI = 0; faceI < mesh().nInternalFaces(); ++faceI)
+    {
+        const label cellP = owner[faceI];
+        const label cellN = neighbour[faceI];
+        const scalar d = mag(centres[cellN] - centres[cellP]);
+        const vector n = faceAreas[faceI]/magFaceAreas[faceI];
+        List<scalar> APP(nCoeff*nCoeff, 0.0);
+        List<scalar> APN(nCoeff*nCoeff, 0.0);
+        List<scalar> ANP(nCoeff*nCoeff, 0.0);
+        List<scalar> ANN(nCoeff*nCoeff, 0.0);
+
+        forAll(points[faceI], qI)
+        {
+            const compactVariationalReconstruction::BasisRows rowsP =
+                reconstruction.basisRows(cellP, points[faceI][qI], d, n);
+            const compactVariationalReconstruction::BasisRows rowsN =
+                reconstruction.basisRows(cellN, points[faceI][qI], d, n);
+            const scalar scale = weights[faceI][qI]/d;
+
+            for (label rowCoeff = 0; rowCoeff < nCoeff; ++rowCoeff)
+            {
+                for (label colCoeff = 0; colCoeff < nCoeff; ++colCoeff)
+                {
+                    const label index = rowCoeff*nCoeff + colCoeff;
+                    const scalar pp =
+                        rowsP.value[rowCoeff]*rowsP.value[colCoeff]
+                      + rowsP.normalGradient[rowCoeff]
+                       *rowsP.normalGradient[colCoeff]
+                      + rowsP.normalHessian[rowCoeff]
+                       *rowsP.normalHessian[colCoeff];
+                    const scalar pn =
+                        rowsP.value[rowCoeff]*rowsN.value[colCoeff]
+                      + rowsP.normalGradient[rowCoeff]
+                       *rowsN.normalGradient[colCoeff]
+                      + rowsP.normalHessian[rowCoeff]
+                       *rowsN.normalHessian[colCoeff];
+                    const scalar np =
+                        rowsN.value[rowCoeff]*rowsP.value[colCoeff]
+                      + rowsN.normalGradient[rowCoeff]
+                       *rowsP.normalGradient[colCoeff]
+                      + rowsN.normalHessian[rowCoeff]
+                       *rowsP.normalHessian[colCoeff];
+                    const scalar nn =
+                        rowsN.value[rowCoeff]*rowsN.value[colCoeff]
+                      + rowsN.normalGradient[rowCoeff]
+                       *rowsN.normalGradient[colCoeff]
+                      + rowsN.normalHessian[rowCoeff]
+                       *rowsN.normalHessian[colCoeff];
+
+                    APP[index] += scale*pp;
+                    APN[index] -= scale*pn;
+                    ANP[index] -= scale*np;
+                    ANN[index] += scale*nn;
+                }
+            }
+        }
+
+        insertBlock(cellP, cellP, APP);
+        insertBlock(cellP, cellN, APN);
+        insertBlock(cellN, cellP, ANP);
+        insertBlock(cellN, cellN, ANN);
+    }
+
+    forAll(mesh().boundary(), patchI)
+    {
+        const fvPatch& patch = mesh().boundary()[patchI];
+
+        if (isA<emptyFvPatch>(patch))
+        {
+            continue;
+        }
+
+        if
+        (
+            !isA<fixedDisplacementFvPatchVectorField>
+            (
+                D().boundaryField()[patchI]
+            )
+        )
+        {
+            FatalErrorInFunction
+                << compactVariationalReconstruction::typeName
+                << " coefficient Jacobian supports only fixedDisplacement-"
+                << "derived and empty patches. Patch " << patch.name()
+                << " has field type " << D().boundaryField()[patchI].type()
+                << abort(FatalError);
+        }
+
+        const labelUList& faceCells = patch.faceCells();
+        forAll(faceCells, patchFaceI)
+        {
+            const label faceI = patch.start() + patchFaceI;
+            const label cellP = faceCells[patchFaceI];
+            const scalar d = mag(mesh().Cf()[faceI] - centres[cellP]);
+            List<scalar> APP(nCoeff*nCoeff, 0.0);
+
+            forAll(points[faceI], qI)
+            {
+                const FixedList
+                <
+                    scalar,
+                    compactVariationalReconstruction::nQuadraticCoefficients
+                > phi = reconstruction.basisValues
+                (
+                    cellP,
+                    points[faceI][qI]
+                );
+                const scalar scale = weights[faceI][qI]/d;
+
+                for (label rowCoeff = 0; rowCoeff < nCoeff; ++rowCoeff)
+                {
+                    for (label colCoeff = 0; colCoeff < nCoeff; ++colCoeff)
+                    {
+                        APP[rowCoeff*nCoeff + colCoeff] +=
+                            scale*phi[rowCoeff]*phi[colCoeff];
+                    }
+                }
+            }
+
+            insertBlock(cellP, cellP, APP);
+        }
+    }
+
+    return 0;
+}
+#endif
 
 void linGeomTotalDispSolid::predict()
 {
@@ -393,6 +618,11 @@ bool linGeomTotalDispSolid::evolveSnes()
 
     D().correctBoundaryConditions();
 
+    if (compactVariational_)
+    {
+        extractCompactCoefficients(foamPetscSnesHelper::solution());
+    }
+
     if (solvePressure())
     {
         // Map the PETSc solution to the p field
@@ -409,7 +639,17 @@ bool linGeomTotalDispSolid::evolveSnes()
     }
 
     // Update gradient of displacement
-    if (highOrderResidual())
+    if (compactVariational_)
+    {
+        compactReconstruction().cellGradients
+        (
+            compactCoefficients_,
+            gradD().primitiveFieldRef()
+        );
+
+        mechanical().correct(sigma());
+    }
+    else if (highOrderResidual())
     {
         gradD() = displacementLeastSquares().grad(D());
 
@@ -594,9 +834,44 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         dimensionedVector("zero", dimLength/pow(dimTime, 2), vector::zero)
     ),
     predictor_(solidModelDict().lookupOrDefault<Switch>("predictor", false)),
+    compactVariational_
+    (
+        highOrderResidual()
+     && isA<compactVariationalReconstruction>(displacementLeastSquares())
+    ),
+    compactCoefficients_
+    (
+        compactVariational_
+      ? compactVariationalReconstruction::nNonConstantMonomials(2, 2)
+      : 0
+    ),
+    compactERef_(gAverage(impK_.primitiveField())),
+    compactURef_
+    (
+        solidModelDict().lookupOrDefault<scalar>
+        (
+            "compactVariationalURef",
+            1.0
+        )
+    ),
+    compactFRef_(compactERef_*compactURef_),
+    reportCompactResidualNorms_
+    (
+        solidModelDict().lookupOrDefault<Switch>
+        (
+            "reportCompactResidualNorms",
+            true
+        )
+    ),
     blockSize_
     (
-        solvePressure()
+        compactVariational_
+      ? 2
+       *(
+            compactVariationalReconstruction::nNonConstantMonomials(2, 2)
+          + 1
+        )
+      : solvePressure()
       ? label(solidModel::twoD() ? 3 : 4)
       : label(solidModel::twoD() ? 2 : 3)
     ),
@@ -616,13 +891,81 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
 {
     DisRequired();
 
+    if (compactVariational_)
+    {
+        if (!solidModel::twoD() || solvePressure())
+        {
+            FatalErrorInFunction
+                << compactVariationalReconstruction::typeName
+                << " currently requires 2-D displacement-only mechanics"
+                << abort(FatalError);
+        }
+
+        if (highOrderJacobian())
+        {
+            FatalErrorInFunction
+                << "highOrderJacobian must be false for the initial "
+                << compactVariationalReconstruction::typeName
+                << " block-diagonal preconditioner" << abort(FatalError);
+        }
+
+        if (predictor_)
+        {
+            FatalErrorInFunction
+                << "predictor must be false for the initial static "
+                << compactVariationalReconstruction::typeName
+                << " proof of concept" << abort(FatalError);
+        }
+
+        if (compactERef_ <= VSMALL || compactURef_ <= VSMALL)
+        {
+            FatalErrorInFunction
+                << "Compact residual reference scales must be positive: "
+                << "E_ref=" << compactERef_ << ", U_ref=" << compactURef_
+                << abort(FatalError);
+        }
+
+        forAll(compactCoefficients_, coeffI)
+        {
+            compactCoefficients_[coeffI].setSize(mesh().nCells());
+            compactCoefficients_[coeffI] = vector::zero;
+        }
+
+        const compactVariationalReconstruction& reconstruction =
+            compactReconstruction();
+
+        Info<< "Compact variational algebraic cell block:" << nl
+            << "    [Dx Dy a1x a1y a2x a2y a3x a3y a4x a4y a5x a5y]"
+            << nl
+            << "    blockSize = " << blockSize_ << nl
+            << "    mechanics quadrature (cell, face) = ("
+            << reconstruction.quadrature().cellOrder() << ", "
+            << reconstruction.quadrature().faceOrder() << ")" << nl
+            << "    variational face quadrature order = "
+            << reconstruction.variationalQuadrature().faceOrder() << nl
+            << "    E_ref = " << compactERef_ << nl
+            << "    U_ref = " << compactURef_ << nl
+            << "    F_ref = " << compactFRef_ << endl;
+    }
+
     // Force all required old-time fields to be created
     fvm::d2dt2(D());
 
     // For consistent restarts, we will calculate the gradient field
     D().correctBoundaryConditions();
     D().storePrevIter();
-    mechanical().grad(D(), gradD());
+    if (compactVariational_)
+    {
+        compactReconstruction().cellGradients
+        (
+            compactCoefficients_,
+            gradD().primitiveFieldRef()
+        );
+    }
+    else
+    {
+        mechanical().grad(D(), gradD());
+    }
 
     Info<< "solvePressure = " << solvePressure() << endl;
 
@@ -860,7 +1203,34 @@ label linGeomTotalDispSolid::initialiseJacobian(Mat& jac)
 label linGeomTotalDispSolid::initialiseSolution(Vec& x)
 {
     // Initialise based on mesh.nCells()
-    return foamPetscSnesHelper::initialiseSolution(x, mesh(), blockSize_);
+    const label error =
+        foamPetscSnesHelper::initialiseSolution(x, mesh(), blockSize_);
+
+    if (error || !compactVariational_)
+    {
+        return error;
+    }
+
+    foamPetscSnesHelper::InsertFieldComponents<vector>
+    (
+        D().primitiveField(),
+        x,
+        0,
+        makeList<label>({0, 1})
+    );
+
+    forAll(compactCoefficients_, coeffI)
+    {
+        foamPetscSnesHelper::InsertFieldComponents<vector>
+        (
+            compactCoefficients_[coeffI],
+            x,
+            2*(coeffI + 1),
+            makeList<label>({0, 1})
+        );
+    }
+
+    return 0;
 }
 
 
@@ -884,6 +1254,11 @@ label linGeomTotalDispSolid::formResidual
       ? makeList<label>({0,1})
       : makeList<label>({0,1,2})
     );
+
+    if (compactVariational_)
+    {
+        extractCompactCoefficients(x);
+    }
 
     // Enforce the boundary conditions
     D.correctBoundaryConditions();
@@ -914,7 +1289,27 @@ label linGeomTotalDispSolid::formResidual
         dimensionedVector("0", dimPressure, vector::zero)
     );
 
-    if (highOrderResidual())
+    if (compactVariational_)
+    {
+        const compactVariationalReconstruction& reconstruction =
+            compactReconstruction();
+
+        reconstruction.cellGradients
+        (
+            compactCoefficients_,
+            gradD().primitiveFieldRef()
+        );
+
+        reconstruction.mechanicsFaceGradients
+        (
+            compactCoefficients_,
+            gradDQuad()
+        );
+
+        mechanical().correct(gradDQuad(), sigmaQuad());
+        traction = hofvc::surfaceIntegrate(sigmaQuad(), mesh);
+    }
+    else if (highOrderResidual())
     {
         // Update cell-centre gradient of displacement
         // Consider switching to mechanical().grad() interface
@@ -1015,8 +1410,11 @@ label linGeomTotalDispSolid::formResidual
     // Add stabilisation to the traction
     // We add this before enforcing the traction condition as the
     // stabilisation is set to zero on traction boundaries
-    momentumStabilisation().updateVector(D, &gradD());
-    traction += impKf_*momentumStabilisation().faceVector();
+    if (!compactVariational_)
+    {
+        momentumStabilisation().updateVector(D, &gradD());
+        traction += impKf_*momentumStabilisation().faceVector();
+    }
 
     // Enforce traction boundary conditions
     enforceTractionBoundaries(traction, D, n);
@@ -1051,6 +1449,52 @@ label linGeomTotalDispSolid::formResidual
     // Note that "source()" is already multiplied by the volumes
     residual -= fvOptions()(ds_, const_cast<volVectorField&>(D))().source();
 #endif
+
+    if (compactVariational_)
+    {
+        const scalar mechanicsNorm = sqrt(gSum(magSqr(residual)));
+        residual /= compactFRef_;
+
+        List<vectorField> reconstructionResidual;
+        compactReconstruction().reconstructionResidual
+        (
+            D,
+            compactCoefficients_,
+            reconstructionResidual
+        );
+
+        scalar reconstructionNormSquared = 0.0;
+        scalar scaledReconstructionNormSquared = 0.0;
+        const scalar reconstructionScale = compactERef_/compactFRef_;
+
+        forAll(reconstructionResidual, coeffI)
+        {
+            reconstructionNormSquared +=
+                gSum(magSqr(reconstructionResidual[coeffI]));
+            reconstructionResidual[coeffI] *= reconstructionScale;
+            scaledReconstructionNormSquared +=
+                gSum(magSqr(reconstructionResidual[coeffI]));
+
+            foamPetscSnesHelper::InsertFieldComponents<vector>
+            (
+                reconstructionResidual[coeffI],
+                f,
+                2*(coeffI + 1),
+                makeList<label>({0, 1})
+            );
+        }
+
+        if (reportCompactResidualNorms_)
+        {
+            Info<< "Compact residual blocks: "
+                << "|R_mechanics|=" << mechanicsNorm
+                << ", |R_mechanics/F_ref|=" << mechanicsNorm/compactFRef_
+                << ", |R_reconstruction|="
+                << sqrt(reconstructionNormSquared)
+                << ", |E_ref R_reconstruction/F_ref|="
+                << sqrt(scaledReconstructionNormSquared) << endl;
+        }
+    }
 
     // Copy the residual into the f field
     foamPetscSnesHelper::InsertFieldComponents<vector>
@@ -1088,6 +1532,38 @@ label linGeomTotalDispSolid::formJacobian
 
     // Enforce the boundary conditions
     D.correctBoundaryConditions();
+
+    if (compactVariational_)
+    {
+        // Block-diagonal Stage-1 approximation:
+        // P = diag(K_DD, A_rec). K_DD is the existing compact scalar
+        // Laplacian mechanics surrogate; A_rec is the exact constant
+        // coefficient Hessian of the Wang functional.
+        fvVectorMatrix approxMechanicsJ
+        (
+            fvm::laplacian(impKf_, D, "compactVariationalPreconditioner")
+          - rho()*fvm::d2dt2(D)
+        );
+
+        if (dampingCoeff().value() > SMALL)
+        {
+            approxMechanicsJ -= dampingCoeff()*rho()*fvm::ddt(D);
+        }
+
+        approxMechanicsJ.relax();
+        approxMechanicsJ *= 1.0/compactFRef_;
+
+        foamPetscSnesHelper::InsertFvMatrixIntoPETScMatrix
+        (
+            approxMechanicsJ,
+            jac,
+            0,
+            0,
+            2
+        );
+
+        return insertCompactCoefficientJacobian(jac);
+    }
 
     if (solvePressure())
     {
