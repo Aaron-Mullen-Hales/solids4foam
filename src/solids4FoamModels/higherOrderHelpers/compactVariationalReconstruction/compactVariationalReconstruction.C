@@ -24,7 +24,8 @@ addToRunTimeSelectionTable
     dictionary
 );
 
-const label compactVariationalReconstruction::nQuadraticCoefficients;
+const label compactVariationalReconstruction::maxPolynomialOrder;
+const label compactVariationalReconstruction::maxCoefficients;
 
 
 label compactVariationalReconstruction::nNonConstantMonomials
@@ -51,15 +52,84 @@ label compactVariationalReconstruction::nNonConstantMonomials
 }
 
 
+scalar compactVariationalReconstruction::fallingFactorial
+(
+    const label m,
+    const label k
+)
+{
+    if (k > m)
+    {
+        return 0.0;
+    }
+
+    scalar result = 1.0;
+    for (label i = 0; i < k; ++i)
+    {
+        result *= scalar(m - i);
+    }
+
+    return result;
+}
+
+
+scalar compactVariationalReconstruction::intPow
+(
+    const scalar x,
+    const label k
+)
+{
+    scalar result = 1.0;
+    for (label i = 0; i < k; ++i)
+    {
+        result *= x;
+    }
+
+    return result;
+}
+
+
+void compactVariationalReconstruction::generateExponents()
+{
+    // Graded order with the x power descending within each degree:
+    // p=2: x, y, x^2, xy, y^2; p=3 appends x^3, x^2y, xy^2, y^3
+    exponents_.setSize(nCoefficients_);
+
+    label index = 0;
+    for (label degree = 1; degree <= polynomialOrder_; ++degree)
+    {
+        for (label m = degree; m >= 0; --m)
+        {
+            exponents_[index][0] = m;
+            exponents_[index][1] = degree - m;
+            ++index;
+        }
+    }
+
+    if (index != nCoefficients_)
+    {
+        FatalErrorInFunction
+            << "Generated " << index << " monomials but expected "
+            << nCoefficients_ << abort(FatalError);
+    }
+}
+
+
 void compactVariationalReconstruction::calculateCellGeometry() const
 {
     halfWidths_.setSize(mesh_.nCells());
-    normalisedMoments_.setSize(mesh_.nCells());
+    cellMoments_.setSize(mesh_.nCells());
 
     const pointField& points = mesh_.points();
     const cellList& cells = mesh_.cells();
-    const List<symmTensor>& physicalMoments =
+    const List<symmTensor>& secondMoments =
         mechanicsQuadrature_.secondOrderCellMoments();
+    const List<symmTensor3rdOrder>* thirdMomentsPtr = nullptr;
+
+    if (polynomialOrder_ >= 3)
+    {
+        thirdMomentsPtr = &mechanicsQuadrature_.thirdOrderCellMoments();
+    }
 
     forAll(cells, cellI)
     {
@@ -90,12 +160,38 @@ void compactVariationalReconstruction::calculateCellGeometry() const
         }
 
         halfWidths_[cellI] = vector(deltaX, deltaY, 0.0);
-        normalisedMoments_[cellI] = vector
-        (
-            physicalMoments[cellI].xx()/sqr(deltaX),
-            physicalMoments[cellI].xy()/(deltaX*deltaY),
-            physicalMoments[cellI].yy()/sqr(deltaY)
-        );
+
+        // Dimensionless moments mean(delta_x^m delta_y^n). The physical
+        // moments are volume-normalised central moments about mesh.C(), so
+        // the first-order moments vanish and the higher ones are divided by
+        // Delta_x^m Delta_y^n
+        basisList& moments = cellMoments_[cellI];
+        moments = Zero;
+
+        forAll(exponents_, coeffI)
+        {
+            const label m = exponents_[coeffI][0];
+            const label n = exponents_[coeffI][1];
+            const scalar scaling = intPow(deltaX, m)*intPow(deltaY, n);
+
+            if (m + n == 2)
+            {
+                const symmTensor& M = secondMoments[cellI];
+                const scalar physical =
+                    (m == 2) ? M.xx() : (m == 1) ? M.xy() : M.yy();
+                moments[coeffI] = physical/scaling;
+            }
+            else if (m + n == 3)
+            {
+                const symmTensor3rdOrder& M = (*thirdMomentsPtr)[cellI];
+                const scalar physical =
+                    (m == 3) ? M.xxx()
+                  : (m == 2) ? M.xxy()
+                  : (m == 1) ? M.xyy()
+                  : M.yyy();
+                moments[coeffI] = physical/scaling;
+            }
+        }
     }
 }
 
@@ -113,10 +209,10 @@ void compactVariationalReconstruction::checkState
             << cellAverages.size() << abort(FatalError);
     }
 
-    if (coefficients.size() != nQuadraticCoefficients)
+    if (coefficients.size() != nCoefficients_)
     {
         FatalErrorInFunction
-            << "Expected " << nQuadraticCoefficients
+            << "Expected " << nCoefficients_
             << " coefficient fields, received " << coefficients.size()
             << abort(FatalError);
     }
@@ -143,10 +239,12 @@ compactVariationalReconstruction::compactVariationalReconstruction
 :
     leastSquaresScheme(mesh),
     polynomialOrder_(readLabel(dict.lookup("polynomialOrder"))),
+    nCoefficients_(nNonConstantMonomials(polynomialOrder_, 2)),
+    exponents_(),
     mechanicsQuadrature_(mesh, polynomialOrder_, polynomialOrder_ - 1),
     variationalQuadrature_(mesh, polynomialOrder_, 2*polynomialOrder_),
     halfWidths_(mesh.nCells(), vector::zero),
-    normalisedMoments_(mesh.nCells(), vector::zero),
+    cellMoments_(mesh.nCells()),
     unusedStencilPtr_(),
     unusedFaceStencilPtr_(),
     unusedFaceCoeffsPtr_()
@@ -165,21 +263,21 @@ compactVariationalReconstruction::compactVariationalReconstruction
             << abort(FatalError);
     }
 
-    if (polynomialOrder_ != 2)
+    if (polynomialOrder_ < 2 || polynomialOrder_ > maxPolynomialOrder)
     {
         FatalErrorInFunction
-            << typeName << " currently supports polynomialOrder 2 only; "
+            << typeName << " currently supports polynomialOrder 2 or 3; "
             << "received " << polynomialOrder_ << abort(FatalError);
     }
 
-    if (nNonConstantMonomials(polynomialOrder_, 2)
-     != nQuadraticCoefficients)
+    if (nCoefficients_ > maxCoefficients)
     {
         FatalErrorInFunction
             << "Internal coefficient-count inconsistency"
             << abort(FatalError);
     }
 
+    generateExponents();
     calculateCellGeometry();
 }
 
@@ -188,7 +286,7 @@ compactVariationalReconstruction::~compactVariationalReconstruction()
 {}
 
 
-FixedList<scalar, compactVariationalReconstruction::nQuadraticCoefficients>
+compactVariationalReconstruction::basisList
 compactVariationalReconstruction::basisValues
 (
     const label cellI,
@@ -198,14 +296,17 @@ compactVariationalReconstruction::basisValues
     const vector& c = mesh_.C()[cellI];
     const scalar deltaX = (x.x() - c.x())/halfWidths_[cellI].x();
     const scalar deltaY = (x.y() - c.y())/halfWidths_[cellI].y();
-    const vector& moments = normalisedMoments_[cellI];
+    const basisList& moments = cellMoments_[cellI];
 
-    FixedList<scalar, nQuadraticCoefficients> phi(Zero);
-    phi[linearX] = deltaX;
-    phi[linearY] = deltaY;
-    phi[quadraticXX] = sqr(deltaX) - moments.x();
-    phi[quadraticXY] = deltaX*deltaY - moments.y();
-    phi[quadraticYY] = sqr(deltaY) - moments.z();
+    basisList phi(Zero);
+    forAll(exponents_, coeffI)
+    {
+        phi[coeffI] =
+            intPow(deltaX, exponents_[coeffI][0])
+           *intPow(deltaY, exponents_[coeffI][1])
+          - moments[coeffI];
+    }
+
     return phi;
 }
 
@@ -227,33 +328,58 @@ compactVariationalReconstruction::basisRows
     }
 
     const vector& c = mesh_.C()[cellI];
-    const scalar deltaX = (x.x() - c.x())/halfWidths_[cellI].x();
-    const scalar deltaY = (x.y() - c.y())/halfWidths_[cellI].y();
     const scalar scaleX = halfWidths_[cellI].x();
     const scalar scaleY = halfWidths_[cellI].y();
+    const scalar deltaX = (x.x() - c.x())/scaleX;
+    const scalar deltaY = (x.y() - c.y())/scaleY;
 
     BasisRows rows;
-    rows.value = basisValues(cellI, x);
-    rows.normalGradient = Zero;
-    rows.normalHessian = Zero;
+    forAll(rows.row, r)
+    {
+        rows.row[r] = Zero;
+    }
 
-    rows.normalGradient[linearX] = d*n.x()/scaleX;
-    rows.normalGradient[linearY] = d*n.y()/scaleY;
-    rows.normalGradient[quadraticXX] =
-        2.0*d*n.x()*deltaX/scaleX;
-    rows.normalGradient[quadraticXY] =
-        d
-       *(
-            n.x()*deltaY/scaleX
-          + n.y()*deltaX/scaleY
-        );
-    rows.normalGradient[quadraticYY] =
-        2.0*d*n.y()*deltaY/scaleY;
+    rows.row[0] = basisValues(cellI, x);
 
-    rows.normalHessian[quadraticXX] = sqr(d*n.x()/scaleX);
-    rows.normalHessian[quadraticXY] =
-        sqr(d)*n.x()*n.y()/(scaleX*scaleY);
-    rows.normalHessian[quadraticYY] = sqr(d*n.y()/scaleY);
+    // d^r/dn^r = sum_{a=0}^{r} C(r,a) n_x^a n_y^(r-a) d^r/(dx^a dy^(r-a)),
+    // with d^a/dx^a delta_x^m = m!/(m-a)! delta_x^(m-a)/Delta_x^a. The
+    // binomial coefficients are the chain rule of the normal derivative,
+    // not additional weights. Each row carries Wang's d^r/r! factor.
+    scalar dPowerOverFactorial = 1.0;
+
+    for (label r = 1; r <= polynomialOrder_; ++r)
+    {
+        dPowerOverFactorial *= d/scalar(r);
+
+        forAll(exponents_, coeffI)
+        {
+            const label m = exponents_[coeffI][0];
+            const label n_ = exponents_[coeffI][1];
+            scalar derivative = 0.0;
+
+            for (label a = 0; a <= r; ++a)
+            {
+                const label b = r - a;
+
+                if (a > m || b > n_)
+                {
+                    continue;
+                }
+
+                const scalar binomial =
+                    fallingFactorial(r, a)/fallingFactorial(a, a);
+
+                derivative +=
+                    binomial
+                   *intPow(n.x(), a)*intPow(n.y(), b)
+                   *fallingFactorial(m, a)*fallingFactorial(n_, b)
+                   *intPow(deltaX, m - a)*intPow(deltaY, n_ - b)
+                   /(intPow(scaleX, a)*intPow(scaleY, b));
+            }
+
+            rows.row[r][coeffI] = dPowerOverFactorial*derivative;
+        }
+    }
 
     return rows;
 }
@@ -268,8 +394,7 @@ vector compactVariationalReconstruction::polynomialValue
 ) const
 {
     checkState(cellAverages, coefficients);
-    const FixedList<scalar, nQuadraticCoefficients> phi =
-        basisValues(cellI, x);
+    const basisList phi = basisValues(cellI, x);
 
     vector value = cellAverages[cellI];
     forAll(coefficients, coeffI)
@@ -287,32 +412,40 @@ tensor compactVariationalReconstruction::polynomialGradient
     const point& x
 ) const
 {
-    if (coefficients.size() != nQuadraticCoefficients)
+    if (coefficients.size() != nCoefficients_)
     {
         FatalErrorInFunction
-            << "Expected five coefficient fields" << abort(FatalError);
+            << "Expected " << nCoefficients_ << " coefficient fields"
+            << abort(FatalError);
     }
 
     const vector& c = mesh_.C()[cellI];
-    const scalar deltaX = (x.x() - c.x())/halfWidths_[cellI].x();
-    const scalar deltaY = (x.y() - c.y())/halfWidths_[cellI].y();
     const scalar scaleX = halfWidths_[cellI].x();
     const scalar scaleY = halfWidths_[cellI].y();
+    const scalar deltaX = (x.x() - c.x())/scaleX;
+    const scalar deltaY = (x.y() - c.y())/scaleY;
 
-    const vector duDx =
-    (
-        coefficients[linearX][cellI]
-      + 2.0*coefficients[quadraticXX][cellI]*deltaX
-      + coefficients[quadraticXY][cellI]*deltaY
-    )/scaleX;
+    vector duDx = vector::zero;
+    vector duDy = vector::zero;
 
-    const vector duDy =
-    (
-        coefficients[linearY][cellI]
-      + coefficients[quadraticXY][cellI]*deltaX
-      + 2.0*coefficients[quadraticYY][cellI]*deltaY
-    )/scaleY;
+    forAll(exponents_, coeffI)
+    {
+        const label m = exponents_[coeffI][0];
+        const label n = exponents_[coeffI][1];
+        const vector& a = coefficients[coeffI][cellI];
 
+        if (m > 0)
+        {
+            duDx += a*scalar(m)*intPow(deltaX, m - 1)*intPow(deltaY, n)/scaleX;
+        }
+
+        if (n > 0)
+        {
+            duDy += a*scalar(n)*intPow(deltaX, m)*intPow(deltaY, n - 1)/scaleY;
+        }
+    }
+
+    // OpenFOAM convention: (grad D)_ij = d_i D_j
     tensor gradient = tensor::zero;
     gradient.xx() = duDx.x();
     gradient.xy() = duDx.y();
@@ -418,7 +551,7 @@ void compactVariationalReconstruction::reconstructionResidual
             << abort(FatalError);
     }
 
-    result.setSize(nQuadraticCoefficients);
+    result.setSize(nCoefficients_);
     forAll(result, coeffI)
     {
         result[coeffI].setSize(mesh_.nCells());
@@ -432,57 +565,50 @@ void compactVariationalReconstruction::reconstructionResidual
     const labelUList& owner = mesh_.owner();
     const labelUList& neighbour = mesh_.neighbour();
     const vectorField& centres = mesh_.C();
-    const vectorField& faceAreas = mesh_.Sf();
-    const scalarField& magFaceAreas = mesh_.magSf();
+    const vectorField& faceCentres = mesh_.faceCentres();
+    const vectorField& faceAreas = mesh_.faceAreas();
+    const label nRows = polynomialOrder_ + 1;
 
     for (label faceI = 0; faceI < mesh_.nInternalFaces(); ++faceI)
     {
         const label cellP = owner[faceI];
         const label cellN = neighbour[faceI];
         const scalar d = mag(centres[cellN] - centres[cellP]);
-        const vector n = faceAreas[faceI]/magFaceAreas[faceI];
+        const vector n = faceAreas[faceI]/mag(faceAreas[faceI]);
 
         forAll(points[faceI], qI)
         {
             const BasisRows rowsP = basisRows(cellP, points[faceI][qI], d, n);
             const BasisRows rowsN = basisRows(cellN, points[faceI][qI], d, n);
 
-            vector jump0 = cellAverages[cellP] - cellAverages[cellN];
-            vector jump1 = vector::zero;
-            vector jump2 = vector::zero;
+            // Jumps of the value and of the weighted normal derivatives
+            FixedList<vector, maxPolynomialOrder + 1> jump(vector::zero);
+            jump[0] = cellAverages[cellP] - cellAverages[cellN];
 
-            forAll(coefficients, coeffI)
+            for (label r = 0; r < nRows; ++r)
             {
-                jump0 +=
-                    coefficients[coeffI][cellP]*rowsP.value[coeffI]
-                  - coefficients[coeffI][cellN]*rowsN.value[coeffI];
-                jump1 +=
-                    coefficients[coeffI][cellP]
-                   *rowsP.normalGradient[coeffI]
-                  - coefficients[coeffI][cellN]
-                   *rowsN.normalGradient[coeffI];
-                jump2 +=
-                    coefficients[coeffI][cellP]
-                   *rowsP.normalHessian[coeffI]
-                  - coefficients[coeffI][cellN]
-                   *rowsN.normalHessian[coeffI];
+                forAll(coefficients, coeffI)
+                {
+                    jump[r] +=
+                        coefficients[coeffI][cellP]*rowsP.row[r][coeffI]
+                      - coefficients[coeffI][cellN]*rowsN.row[r][coeffI];
+                }
             }
 
             const scalar scale = weights[faceI][qI]/d;
             forAll(coefficients, coeffI)
             {
-                result[coeffI][cellP] += scale
-                   *(
-                        jump0*rowsP.value[coeffI]
-                      + jump1*rowsP.normalGradient[coeffI]
-                      + jump2*rowsP.normalHessian[coeffI]
-                    );
-                result[coeffI][cellN] -= scale
-                   *(
-                        jump0*rowsN.value[coeffI]
-                      + jump1*rowsN.normalGradient[coeffI]
-                      + jump2*rowsN.normalHessian[coeffI]
-                    );
+                vector contributionP = vector::zero;
+                vector contributionN = vector::zero;
+
+                for (label r = 0; r < nRows; ++r)
+                {
+                    contributionP += jump[r]*rowsP.row[r][coeffI];
+                    contributionN += jump[r]*rowsN.row[r][coeffI];
+                }
+
+                result[coeffI][cellP] += scale*contributionP;
+                result[coeffI][cellN] -= scale*contributionN;
             }
         }
     }
@@ -509,7 +635,7 @@ void compactVariationalReconstruction::reconstructionResidual
         {
             const label faceI = start + patchFaceI;
             const label cellP = faceCells[patchFaceI];
-            const scalar d = mag(mesh_.Cf()[faceI] - centres[cellP]);
+            const scalar d = mag(faceCentres[faceI] - centres[cellP]);
 
             if (patchValues[patchFaceI].size() != points[faceI].size())
             {
@@ -521,8 +647,7 @@ void compactVariationalReconstruction::reconstructionResidual
 
             forAll(points[faceI], qI)
             {
-                const FixedList<scalar, nQuadraticCoefficients> phi =
-                    basisValues(cellP, points[faceI][qI]);
+                const basisList phi = basisValues(cellP, points[faceI][qI]);
                 vector jump = cellAverages[cellP] - patchValues[patchFaceI][qI];
 
                 forAll(coefficients, coeffI)
@@ -834,7 +959,7 @@ compactVariationalReconstruction::thirdGrad
 ) const
 {
     FatalErrorInFunction
-        << "Third derivatives are unsupported for quadratic " << typeName
+        << "Third derivatives are unsupported for " << typeName
         << abort(FatalError);
     return autoPtr<List<symmTensor3rdOrder>>();
 }

@@ -11,18 +11,25 @@ Class
     Foam::compactVariationalReconstruction
 
 Description
-    Proof-of-concept two-dimensional, quadratic variational reconstruction
-    following Wang et al., JCP 337 (2017), 1-26. The five non-constant
+    Proof-of-concept two-dimensional variational reconstruction of degree
+    p=2 or p=3 following Wang et al., JCP 337 (2017), 1-26. The non-constant
     coefficient fields are algebraic state supplied by the caller; they are
     never reconstructed from the cell-average field.
 
-    Coefficient ordering is
+    The zero-mean basis of Wang Eq. (3) is generated from monomial exponents
+    (m,n) in graded order with the x power descending:
 
-        0: delta_x
-        1: delta_y
-        2: delta_x^2 - m20
-        3: delta_x*delta_y - m11
-        4: delta_y^2 - m02
+        p=2: x, y, x^2, xy, y^2
+        p=3: x, y, x^2, xy, y^2, x^3, x^2y, xy^2, y^3
+
+    with delta_x=(x-x_P)/Delta_x, delta_y=(y-y_P)/Delta_y and the cell
+    half-widths of Wang Eq. (4). Every basis function is
+    delta_x^m delta_y^n - mean(delta_x^m delta_y^n), where the dimensionless
+    cell moment is taken from the exact cell quadrature moments.
+
+    The interfacial jump integration is Wang Eq. (7): normal derivatives
+    only, orders 0..p, each weighted by d^r/r!, with the 1/d prefactor;
+    prescribed-value boundaries use the value-only functional of Eq. (36).
 
     The leastSquaresScheme interface is inherited only so existing mechanics
     infrastructure can obtain polynomialOrder() and the mechanics quadrature.
@@ -52,28 +59,33 @@ class compactVariationalReconstruction
 {
 public:
 
-    enum coefficientIndex
-    {
-        linearX = 0,
-        linearY = 1,
-        quadraticXX = 2,
-        quadraticXY = 3,
-        quadraticYY = 4
-    };
+    //- Highest supported polynomial degree
+    static const label maxPolynomialOrder = 3;
 
-    static const label nQuadraticCoefficients = 5;
+    //- Largest supported coefficient count, C(3+2,2)-1
+    static const label maxCoefficients = 9;
 
+    //- Wang rows at one physical point: row[r][l] = (d^r/r!) d^r phi_l/dn^r
+    //  for r=0..polynomialOrder(); row[0] holds the basis values
     struct BasisRows
     {
-        FixedList<scalar, nQuadraticCoefficients> value;
-        FixedList<scalar, nQuadraticCoefficients> normalGradient;
-        FixedList<scalar, nQuadraticCoefficients> normalHessian;
+        FixedList<FixedList<scalar, maxCoefficients>, maxPolynomialOrder + 1>
+            row;
     };
+
+    //- Basis values at one point
+    typedef FixedList<scalar, maxCoefficients> basisList;
 
 private:
 
-    //- Only p=2 is supported by this proof of concept
+    //- Polynomial degree: 2 or 3
     const label polynomialOrder_;
+
+    //- Number of non-constant monomials, C(p+2,2)-1
+    const label nCoefficients_;
+
+    //- Monomial exponents (m,n) of delta_x^m delta_y^n, graded order
+    List<FixedList<label, 2>> exponents_;
 
     //- Existing mechanics convention: cell p, face p-1
     mutable fvMeshQuadrature mechanicsQuadrature_;
@@ -84,15 +96,19 @@ private:
     //- Per-cell (Delta_x, Delta_y, 0)
     mutable vectorField halfWidths_;
 
-    //- Per-cell (m20, m11, m02)
-    mutable vectorField normalisedMoments_;
+    //- Per-cell dimensionless moments mean(delta_x^m delta_y^n), one per
+    //  monomial in exponents_ order
+    mutable List<basisList> cellMoments_;
 
     //- Never constructed: return targets after deliberate NotImplemented
     mutable autoPtr<leastSquaresStencil> unusedStencilPtr_;
     mutable autoPtr<CompactListList<label>> unusedFaceStencilPtr_;
     mutable autoPtr<List<CompactListList<vector>>> unusedFaceCoeffsPtr_;
 
-    //- Calculate cell half-widths and normalised second moments
+    //- Fill exponents_ for polynomialOrder_
+    void generateExponents();
+
+    //- Calculate cell half-widths and dimensionless moments
     void calculateCellGeometry() const;
 
     //- Check coefficient/state sizes
@@ -133,9 +149,28 @@ public:
     //- Generic non-constant monomial count C(p+d,d)-1
     static label nNonConstantMonomials(const label p, const label d);
 
+    //- Falling factorial m!/(m-k)!, zero when k > m
+    static scalar fallingFactorial(const label m, const label k);
+
+    //- x^k for integer k >= 0 by repeated multiplication. Unlike pow(),
+    //  this raises no floating-point flag for 0^0 and is bit-reproducible
+    static scalar intPow(const scalar x, const label k);
+
     virtual label polynomialOrder() const
     {
         return polynomialOrder_;
+    }
+
+    //- Number of non-constant coefficients per displacement component
+    label nCoefficients() const
+    {
+        return nCoefficients_;
+    }
+
+    //- Monomial exponents in coefficient order
+    const List<FixedList<label, 2>>& exponents() const
+    {
+        return exponents_;
     }
 
     //- Mechanics quadrature only
@@ -155,12 +190,13 @@ public:
         return halfWidths_;
     }
 
-    const vectorField& normalisedMoments() const
+    //- Dimensionless cell moments in coefficient order
+    const List<basisList>& cellMoments() const
     {
-        return normalisedMoments_;
+        return cellMoments_;
     }
 
-    //- Wang Phi^0, Phi^1 and Phi^2 rows at one physical point
+    //- Wang Phi^0..Phi^p rows at one physical point
     BasisRows basisRows
     (
         const label cellI,
@@ -170,7 +206,7 @@ public:
     ) const;
 
     //- Zero-mean basis values at one physical point
-    FixedList<scalar, nQuadraticCoefficients> basisValues
+    basisList basisValues
     (
         const label cellI,
         const point& x
@@ -185,7 +221,8 @@ public:
         const point& x
     ) const;
 
-    //- Evaluate gradient of current algebraic polynomial state
+    //- Evaluate gradient of current algebraic polynomial state using the
+    //  OpenFOAM convention (grad D)_ij = d_i D_j
     tensor polynomialGradient
     (
         const List<vectorField>& coefficients,
