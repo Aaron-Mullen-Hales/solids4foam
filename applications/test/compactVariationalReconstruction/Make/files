@@ -1,0 +1,3 @@
+Test-compactVariationalReconstruction.C
+
+EXE = $(FOAM_MODULE_APPBIN)/Test-compactVariationalReconstruction

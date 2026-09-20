@@ -1,0 +1,7 @@
+#!/bin/sh
+cd "${0%/*}" || exit 1
+
+. "$WM_PROJECT_DIR/bin/tools/RunFunctions"
+
+runApplication -case case blockMesh
+runApplication -case case Test-compactVariationalReconstruction
