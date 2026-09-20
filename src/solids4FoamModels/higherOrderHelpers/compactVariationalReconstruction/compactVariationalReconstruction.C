@@ -312,11 +312,11 @@ tensor compactVariationalReconstruction::polynomialGradient
 
     tensor gradient = tensor::zero;
     gradient.xx() = duDx.x();
-    gradient.yx() = duDx.y();
-    gradient.zx() = duDx.z();
-    gradient.xy() = duDy.x();
+    gradient.xy() = duDx.y();
+    gradient.xz() = duDx.z();
+    gradient.yx() = duDy.x();
     gradient.yy() = duDy.y();
-    gradient.zy() = duDy.z();
+    gradient.yz() = duDy.z();
     return gradient;
 }
 

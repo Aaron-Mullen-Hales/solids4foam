@@ -39,11 +39,11 @@ struct quadraticPolynomial
         const vector ddy = cy + cxy*p.x() + 2.0*cyy*p.y();
         tensor result = tensor::zero;
         result.xx() = ddx.x();
-        result.yx() = ddx.y();
-        result.zx() = ddx.z();
-        result.xy() = ddy.x();
+        result.xy() = ddx.y();
+        result.xz() = ddx.z();
+        result.yx() = ddy.x();
         result.yy() = ddy.y();
-        result.zy() = ddy.z();
+        result.yz() = ddy.z();
         return result;
     }
 };
@@ -169,7 +169,8 @@ void testPolynomial
     const compactVariationalReconstruction& reconstruction,
     const quadraticPolynomial& polynomial,
     scalar& residualError,
-    scalar& gradientError
+    scalar& gradientError,
+    FixedList<scalar, 9>& gradientComponentErrors
 )
 {
     vectorField cellAverages;
@@ -196,6 +197,7 @@ void testPolynomial
     residualError = maxResidual(residual);
 
     gradientError = 0.0;
+    gradientComponentErrors = 0.0;
     const CompactListList<point>& facePoints =
         reconstruction.variationalQuadrature().faceQuadPoints();
     const cellList& cells = mesh.cells();
@@ -207,26 +209,55 @@ void testPolynomial
             const label faceI = cellFaces[localFaceI];
             forAll(facePoints[faceI], qI)
             {
+                const tensor actual = reconstruction.polynomialGradient
+                (
+                    coefficients,
+                    cellI,
+                    facePoints[faceI][qI]
+                );
+                const tensor analytical = polynomial.gradient
+                (
+                    facePoints[faceI][qI]
+                );
                 gradientError = max
                 (
                     gradientError,
-                    mag
-                    (
-                        reconstruction.polynomialGradient
-                        (
-                            coefficients,
-                            cellI,
-                            facePoints[faceI][qI]
-                        )
-                      - polynomial.gradient(facePoints[faceI][qI])
-                    )
+                    mag(actual - analytical)
                 );
+
+                const scalar actualComponents[9] =
+                {
+                    actual.xx(), actual.xy(), actual.xz(),
+                    actual.yx(), actual.yy(), actual.yz(),
+                    actual.zx(), actual.zy(), actual.zz()
+                };
+                const scalar analyticalComponents[9] =
+                {
+                    analytical.xx(), analytical.xy(), analytical.xz(),
+                    analytical.yx(), analytical.yy(), analytical.yz(),
+                    analytical.zx(), analytical.zy(), analytical.zz()
+                };
+
+                forAll(gradientComponentErrors, componentI)
+                {
+                    gradientComponentErrors[componentI] = max
+                    (
+                        gradientComponentErrors[componentI],
+                        mag
+                        (
+                            actualComponents[componentI]
+                          - analyticalComponents[componentI]
+                        )
+                    );
+                }
             }
         }
     }
 
     Info<< name << ": max |R_rec| = " << residualError
-        << ", max gradient error = " << gradientError << nl;
+        << ", max gradient error = " << gradientError << nl
+        << "    component errors [xx xy xz yx yy yz zx zy zz] = "
+        << gradientComponentErrors << nl;
 }
 
 } // End anonymous namespace
@@ -290,12 +321,31 @@ int main(int argc, char *argv[])
         vector(0.35, -1.05, 0.0)
     };
 
+    // Purely skew off-diagonal gradient: d(v)/dx=-3 and d(u)/dy=2.
+    // A transposed vector-gradient implementation swaps xy and yx and must
+    // therefore fail this test component-by-component.
+    const quadraticPolynomial orientation
+    {
+        vector(0.1, -0.2, 0.0),
+        vector(0.0, -3.0, 0.0),
+        vector(2.0, 0.0, 0.0),
+        vector::zero,
+        vector::zero,
+        vector::zero
+    };
+
     scalar constantResidual = 0.0;
     scalar constantGradient = 0.0;
     scalar linearResidual = 0.0;
     scalar linearGradient = 0.0;
     scalar quadraticResidual = 0.0;
     scalar quadraticGradient = 0.0;
+    scalar orientationResidual = 0.0;
+    scalar orientationGradient = 0.0;
+    FixedList<scalar, 9> constantGradientComponents(0.0);
+    FixedList<scalar, 9> linearGradientComponents(0.0);
+    FixedList<scalar, 9> quadraticGradientComponents(0.0);
+    FixedList<scalar, 9> orientationGradientComponents(0.0);
 
     testPolynomial
     (
@@ -304,7 +354,8 @@ int main(int argc, char *argv[])
         reconstruction,
         constant,
         constantResidual,
-        constantGradient
+        constantGradient,
+        constantGradientComponents
     );
     testPolynomial
     (
@@ -313,7 +364,8 @@ int main(int argc, char *argv[])
         reconstruction,
         linear,
         linearResidual,
-        linearGradient
+        linearGradient,
+        linearGradientComponents
     );
     testPolynomial
     (
@@ -322,7 +374,18 @@ int main(int argc, char *argv[])
         reconstruction,
         quadratic,
         quadraticResidual,
-        quadraticGradient
+        quadraticGradient,
+        quadraticGradientComponents
+    );
+    testPolynomial
+    (
+        "orientation",
+        mesh,
+        reconstruction,
+        orientation,
+        orientationResidual,
+        orientationGradient,
+        orientationGradientComponents
     );
 
     vectorField cellAverages;
@@ -411,9 +474,11 @@ int main(int argc, char *argv[])
         constantResidual > exactTolerance
      || linearResidual > exactTolerance
      || quadraticResidual > exactTolerance
+     || orientationResidual > exactTolerance
      || constantGradient > exactTolerance
      || linearGradient > exactTolerance
      || quadraticGradient > exactTolerance
+     || orientationGradient > exactTolerance
     )
     {
         FatalErrorInFunction
