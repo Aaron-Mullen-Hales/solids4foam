@@ -416,6 +416,42 @@ fixedDisplacementFvPatchVectorField::evaluateQuadrature
     return tQuadPointsValue;
 }
 
+
+autoPtr<CompactListList<vector>>
+fixedDisplacementFvPatchVectorField::evaluateQuadrature
+(
+    const CompactListList<point>& facePoints
+) const
+{
+    if (facePoints.size() != this->size())
+    {
+        FatalErrorInFunction
+            << "Expected points for " << this->size()
+            << " patch faces, but received points for "
+            << facePoints.size() << " faces" << nl
+            << abort(FatalError);
+    }
+
+    autoPtr<CompactListList<vector>> tQuadPointsValue
+    (
+        new CompactListList<vector>(facePoints.sizes())
+    );
+
+    CompactListList<vector>& quadPointsValue = autoPtrRef(tQuadPointsValue);
+
+    forAll(*this, faceI)
+    {
+        const vector& faceValue = (*this)[faceI];
+
+        forAll(facePoints[faceI], pointI)
+        {
+            quadPointsValue[faceI][pointI] = faceValue;
+        }
+    }
+
+    return tQuadPointsValue;
+}
+
 void fixedDisplacementFvPatchVectorField::write(Ostream& os) const
 {
     os.writeKeyword("nonOrthogonalCorrections")

@@ -191,6 +191,14 @@ public:
             virtual autoPtr<CompactListList<vector>>
             evaluateQuadrature() const;
 
+            //- Return prescribed values at explicitly supplied points for
+            //  each patch face. The default fixed-displacement behaviour is
+            //  piecewise constant per face.
+            virtual autoPtr<CompactListList<vector>> evaluateQuadrature
+            (
+                const CompactListList<point>& facePoints
+            ) const;
+
         // Mapping functions
 
             //- Map (and resize as needed) from self given a mapping object
