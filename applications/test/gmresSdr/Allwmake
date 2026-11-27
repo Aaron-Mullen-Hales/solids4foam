@@ -1,0 +1,14 @@
+#!/bin/bash
+# Build the standalone GMRES-SDR test (plain PETSc + Eigen; no OpenFOAM).
+# Needs PETSC_DIR/PETSC_ARCH (the existing install) and SOLIDS4FOAM_DIR.
+set -e
+cd "${0%/*}"
+SRC=$SOLIDS4FOAM_DIR/src/solids4FoamModels/numerics/gmresSdr
+OUT=${FOAM_USER_APPBIN:-.}/Test-gmresSdr
+mpicxx -O3 -std=c++14 -Wall -Wno-unused-parameter \
+    -I"$PETSC_DIR/include" -I"$PETSC_DIR/$PETSC_ARCH/include" \
+    -I"$SOLIDS4FOAM_DIR/ThirdParty/eigen3" -I"$SRC" \
+    Test-gmresSdr.C "$SRC/gmresSdrCore.C" "$SRC/s4fKspGmresSdr.C" \
+    -L"$PETSC_DIR/$PETSC_ARCH/lib" -Wl,-rpath,"$PETSC_DIR/$PETSC_ARCH/lib" -lpetsc \
+    -o "$OUT"
+echo "built $OUT"

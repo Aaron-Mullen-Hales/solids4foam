@@ -30,6 +30,8 @@ License
 #include <petsc/private/pcimpl.h>
 #include "petscdmshell.h"
 #include <cstdlib>
+#include <cstdio>
+#include "s4fKspGmresSdr.H"
 #ifdef OPENFOAM_NOT_EXTEND
     #include "symmetryPlaneFvPatchFields.H"
 #endif
@@ -444,6 +446,78 @@ const leastSquaresS4fVectors& foamPetscSnesHelper::lsVectors
 }
 
 
+
+// RESEARCH (gmres-sdr): opt-in per-linear-solve diagnostics (S4F_KSP_DIAG=<csv>)
+// After every KSPSolve: true left-preconditioned residual ||P^{-1}(b - J x)||,
+// unpreconditioned ||b - J x|| and its per-component (block) norms. Costs one
+// extra Jv and one extra P application per solve; diagnostic runs only.
+static PetscErrorCode s4fKspDiagPostSolve(KSP ksp, Vec b, Vec x, void*)
+{
+    PetscFunctionBeginUser;
+    const char* file = std::getenv("S4F_KSP_DIAG");
+    if (!file) PetscFunctionReturn(PETSC_SUCCESS);
+    static long count = 0;
+    Mat Amat, Pmat;
+    PetscCall(KSPGetOperators(ksp, &Amat, &Pmat));
+    PC pc;
+    PetscCall(KSPGetPC(ksp, &pc));
+    Vec t, u;
+    PetscCall(VecDuplicate(b, &t));
+    PetscCall(VecDuplicate(b, &u));
+    PetscCall(MatMult(Amat, x, t));
+    PetscCall(VecAYPX(t, -1.0, b));
+    PetscReal nUn, nPre, nb, nPb;
+    PetscCall(VecNorm(t, NORM_2, &nUn));
+    PetscCall(VecNorm(b, NORM_2, &nb));
+    PetscCall(PCApply(pc, t, u));
+    PetscCall(VecNorm(u, NORM_2, &nPre));
+    PetscCall(PCApply(pc, b, u));
+    PetscCall(VecNorm(u, NORM_2, &nPb));
+    PetscInt bs = 1;
+    PetscCall(MatGetBlockSize(Pmat, &bs));
+    std::vector<PetscReal> comp(size_t(bs), 0.0);
+    if (bs > 1)
+    {
+        PetscCall(VecSetBlockSize(t, bs));
+        PetscCall(VecStrideNormAll(t, NORM_2, comp.data()));
+    }
+    PetscInt its;
+    KSPConvergedReason reason;
+    PetscReal rnorm;
+    PetscCall(KSPGetIterationNumber(ksp, &its));
+    PetscCall(KSPGetConvergedReason(ksp, &reason));
+    PetscCall(KSPGetResidualNorm(ksp, &rnorm));
+    KSPType type;
+    PetscCall(KSPGetType(ksp, &type));
+    PetscReal rtol, atol, dtol;
+    PetscInt maxit;
+    PetscCall(KSPGetTolerances(ksp, &rtol, &atol, &dtol, &maxit));
+    PetscMPIInt rank;
+    PetscCallMPI(MPI_Comm_rank(PetscObjectComm((PetscObject)ksp), &rank));
+    if (rank == 0)
+    {
+        FILE* fp = std::fopen(file, "a");
+        if (fp)
+        {
+            if (count == 0)
+            {
+                std::fprintf(fp, "solve,ksp,its,reason,rtol,rnorm_reported,prec_true,prec_rhs,unprec,unprec_rhs");
+                for (PetscInt c = 0; c < bs; ++c) std::fprintf(fp, ",unprec_c%d", int(c));
+                std::fprintf(fp, "\n");
+            }
+            std::fprintf(fp, "%ld,%s,%d,%d,%.6e,%.10e,%.10e,%.10e,%.10e,%.10e",
+                count, type, int(its), int(reason), double(rtol), double(rnorm), double(nPre), double(nPb), double(nUn), double(nb));
+            for (PetscInt c = 0; c < bs; ++c) std::fprintf(fp, ",%.10e", double(comp[size_t(c)]));
+            std::fprintf(fp, "\n");
+            std::fclose(fp);
+        }
+    }
+    ++count;
+    PetscCall(VecDestroy(&t));
+    PetscCall(VecDestroy(&u));
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 label foamPetscSnesHelper::initialiseSnes()
 {
     if (snes_.s)
@@ -507,9 +581,20 @@ label foamPetscSnesHelper::initialiseSnes()
         DMDestroy(&dm); // SNES holds a ref
     }
 
+    // RESEARCH (gmres-sdr): register the opt-in -ksp_type s4f_gmres_sdr
+    AssertPETSc(s4fKspGmresSdrRegister());
+
     // Set solver options
     // Uses default options, can be overridden by command line options
     AssertPETSc(SNESSetFromOptions(snes_.s));
+
+    // RESEARCH (gmres-sdr): opt-in post-solve diagnostics
+    if (std::getenv("S4F_KSP_DIAG"))
+    {
+        KSP ksp;
+        AssertPETSc(SNESGetKSP(snes_.s, &ksp));
+        AssertPETSc(KSPSetPostSolve(ksp, s4fKspDiagPostSolve, nullptr));
+    }
 
     // Attach the solid model context if the "physics" precondition is chosen
     // This needs to happen after SNESSetFromOptions
@@ -1881,13 +1966,58 @@ int foamPetscSnesHelper::solve(const bool returnOnSnesError)
     // Un-load the options file
     PetscOptionsPop();
 
-    // RESEARCH (gmres-sdr): write the cumulative PETSc log (opt-in)
+    // RESEARCH (gmres-sdr): write the cumulative per-event PETSc log as CSV
+    // (opt-in). PetscLogView may only be called once per run, so the event
+    // table is queried directly: inclusive time (max over ranks), call count,
+    // flops, global reductions and messages (sum over ranks), main stage.
     if (const char* logFile = std::getenv("S4F_LOG_VIEW"))
     {
-        PetscViewer viewer;
-        PetscViewerASCIIOpen(PETSC_COMM_WORLD, logFile, &viewer);
-        PetscLogView(viewer);
-        PetscViewerDestroy(&viewer);
+        PetscLogState state = nullptr;
+        PetscLogGetState(&state);
+        PetscInt nEvents = 0;
+        if (state)
+        {
+            PetscLogStateGetNumEvents(state, &nEvents);
+        }
+        PetscMPIInt rank = 0;
+        MPI_Comm_rank(PETSC_COMM_WORLD, &rank);
+        FILE* fp = nullptr;
+        if (rank == 0)
+        {
+            fp = std::fopen(logFile, "w");
+            std::fprintf
+            (
+                fp,
+                "event,count,time_max,time_min,flops_sum,reductions_max,"
+                "messages_sum\n"
+            );
+        }
+        for (PetscInt e = 0; e < nEvents; ++e)
+        {
+            PetscEventPerfInfo info;
+            PetscLogEventGetPerfInfo(0, PetscLogEvent(e), &info);
+            double loc[5] =
+                {double(info.count), info.time, info.flops,
+                 info.numReductions, info.numMessages};
+            double mx[5], mn[5], sm[5];
+            MPI_Allreduce(loc, mx, 5, MPI_DOUBLE, MPI_MAX, PETSC_COMM_WORLD);
+            MPI_Allreduce(loc, mn, 5, MPI_DOUBLE, MPI_MIN, PETSC_COMM_WORLD);
+            MPI_Allreduce(loc, sm, 5, MPI_DOUBLE, MPI_SUM, PETSC_COMM_WORLD);
+            if (rank == 0 && mx[0] > 0)
+            {
+                const char* name = nullptr;
+                PetscLogEventGetName(PetscLogEvent(e), &name);
+                std::fprintf
+                (
+                    fp, "%s,%.0f,%.9g,%.9g,%.9g,%.0f,%.0f\n",
+                    name ? name : "?", mx[0], mx[1], mn[1], sm[2], mx[3], sm[4]
+                );
+            }
+        }
+        if (fp)
+        {
+            std::fclose(fp);
+        }
     }
 
     // Check convergence
