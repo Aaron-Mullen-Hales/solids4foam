@@ -29,6 +29,7 @@ License
 #include "petscErrorHandling.H"
 #include <petsc/private/pcimpl.h>
 #include "petscdmshell.h"
+#include <cstdlib>
 #ifdef OPENFOAM_NOT_EXTEND
     #include "symmetryPlaneFvPatchFields.H"
 #endif
@@ -582,6 +583,20 @@ foamPetscSnesHelper::foamPetscSnesHelper
     {
         // Initialise PETSc without any options file
         PetscInitialize(NULL, NULL, NULL, NULL);
+
+        // RESEARCH (gmres-sdr): opt-in PETSc profiling. solids4foam never
+        // calls PetscFinalize, so -log_view cannot print; with
+        // S4F_LOG_VIEW=<file> the default log is started here and written
+        // after every SNESSolve (see solve()). Default: off.
+        if (std::getenv("S4F_LOG_VIEW"))
+        {
+            PetscBool logActive = PETSC_FALSE;
+            PetscLogIsActive(&logActive);
+            if (!logActive)
+            {
+                PetscLogDefaultBegin();
+            }
+        }
 
         // Create and store the options database from a dedicated options file
         // or from an OpenFOAM dict
@@ -1865,6 +1880,15 @@ int foamPetscSnesHelper::solve(const bool returnOnSnesError)
 
     // Un-load the options file
     PetscOptionsPop();
+
+    // RESEARCH (gmres-sdr): write the cumulative PETSc log (opt-in)
+    if (const char* logFile = std::getenv("S4F_LOG_VIEW"))
+    {
+        PetscViewer viewer;
+        PetscViewerASCIIOpen(PETSC_COMM_WORLD, logFile, &viewer);
+        PetscLogView(viewer);
+        PetscViewerDestroy(&viewer);
+    }
 
     // Check convergence
     SNESConvergedReason reason;
