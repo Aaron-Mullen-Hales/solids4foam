@@ -596,6 +596,14 @@ label foamPetscSnesHelper::initialiseSnes()
         AssertPETSc(KSPSetPostSolve(ksp, s4fKspDiagPostSolve, nullptr));
     }
 
+    // RESEARCH (gmres-sdr): opt-in true-residual acceptance (S4F_KSP_TRUE_ACCEPT=1)
+    if (std::getenv("S4F_KSP_TRUE_ACCEPT"))
+    {
+        KSP ksp;
+        AssertPETSc(SNESGetKSP(snes_.s, &ksp));
+        AssertPETSc(s4fKspTrueAcceptSetUp(ksp));
+    }
+
     // Attach the solid model context if the "physics" precondition is chosen
     // This needs to happen after SNESSetFromOptions
     // {

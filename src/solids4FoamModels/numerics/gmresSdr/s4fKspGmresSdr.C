@@ -27,6 +27,7 @@ Description
 #include "gmresSdrCore.H"
 #include <petsc/private/kspimpl.h>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 using namespace Foam::gmresSdr;
@@ -261,5 +262,102 @@ extern "C" PetscErrorCode s4fKspGmresSdrRegister(void)
         PetscCall(KSPRegister("s4f_gmres_sdr", KSPCreate_S4FSDR));
         registered = PETSC_TRUE;
     }
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+
+// RESEARCH (opt-in): true-residual acceptance wrapper for any KSP (left PC)
+namespace
+{
+struct S4FTrueAcceptCtx
+{
+    void* defCtx = nullptr;
+    Vec t = nullptr, v = nullptr, z = nullptr;
+};
+
+PetscLogEvent evTrueChk_ = 0, evTrueRej_ = 0;
+
+PetscErrorCode S4FTrueAcceptDestroy(void* ctx)
+{
+    PetscFunctionBegin;
+    S4FTrueAcceptCtx* c = static_cast<S4FTrueAcceptCtx*>(ctx);
+    if (c)
+    {
+        PetscCall(KSPConvergedDefaultDestroy(c->defCtx));
+        PetscCall(VecDestroy(&c->t));
+        PetscCall(VecDestroy(&c->v));
+        PetscCall(VecDestroy(&c->z));
+        delete c;
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+PetscErrorCode S4FTrueAcceptTest
+(
+    KSP ksp, PetscInt n, PetscReal rnorm, KSPConvergedReason* reason, void* ctx
+)
+{
+    PetscFunctionBegin;
+    S4FTrueAcceptCtx* c = static_cast<S4FTrueAcceptCtx*>(ctx);
+    PetscCall(KSPConvergedDefault(ksp, n, rnorm, reason, c->defCtx));
+    if
+    (
+        n > 0
+     && (*reason == KSP_CONVERGED_RTOL || *reason == KSP_CONVERGED_ATOL)
+     && ksp->pc_side == PC_LEFT
+    )
+    {
+        PetscCall(PetscLogEventBegin(evTrueChk_, ksp, 0, 0, 0));
+        if (!c->t)
+        {
+            PetscCall(VecDuplicate(ksp->vec_rhs, &c->t));
+            PetscCall(VecDuplicate(ksp->vec_rhs, &c->v));
+            PetscCall(VecDuplicate(ksp->vec_rhs, &c->z));
+        }
+        // KSPBuildSolution returns x0 unless the KSP is still iterating
+        const KSPConvergedReason accepted = *reason;
+        *reason = KSP_CONVERGED_ITERATING;
+        Vec r;
+        PetscCall(KSPBuildResidual(ksp, c->t, c->v, &r));   // b - A x
+        *reason = accepted;
+        PetscCall(KSP_PCApply(ksp, r, c->z));
+        PetscReal tn;
+        PetscCall(VecNorm(c->z, NORM_2, &tn));
+        PetscCall(PetscLogEventEnd(evTrueChk_, ksp, 0, 0, 0));
+        if (std::getenv("S4F_KSP_TRUE_ACCEPT_VERBOSE"))
+        {
+            PetscCall(PetscPrintf(PetscObjectComm((PetscObject)ksp),
+                "S4F_TrueChk n %d rnorm %.6e true %.6e ttol %.6e\n",
+                int(n), double(rnorm), double(tn), double(ksp->ttol)));
+        }
+        if (tn > ksp->ttol)
+        {
+            PetscCall(PetscLogEventBegin(evTrueRej_, ksp, 0, 0, 0));
+            PetscCall(PetscLogEventEnd(evTrueRej_, ksp, 0, 0, 0));
+            *reason = KSP_CONVERGED_ITERATING;
+        }
+        else
+        {
+            ksp->rnorm = tn;
+        }
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
+} // End anonymous namespace
+
+
+extern "C" PetscErrorCode s4fKspTrueAcceptSetUp(KSP ksp)
+{
+    PetscFunctionBegin;
+    if (!evTrueChk_)
+    {
+        PetscClassId cid;
+        PetscCall(PetscClassIdRegister("S4F true accept", &cid));
+        PetscCall(PetscLogEventRegister("S4F_TrueChk", cid, &evTrueChk_));
+        PetscCall(PetscLogEventRegister("S4F_TrueRej", cid, &evTrueRej_));
+    }
+    S4FTrueAcceptCtx* c = new S4FTrueAcceptCtx();
+    PetscCall(KSPConvergedDefaultCreate(&c->defCtx));
+    PetscCall(KSPSetConvergenceTest(ksp, S4FTrueAcceptTest, c, S4FTrueAcceptDestroy));
     PetscFunctionReturn(PETSC_SUCCESS);
 }
