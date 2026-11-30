@@ -280,6 +280,13 @@ void linGeomTotalDispSolid::setPressureScaling()
             << abort(FatalError);
     }
 
+    if (pressureGauge_ != "none" && pressureGauge_ != "meanZero")
+    {
+        FatalErrorInFunction
+            << "Unknown pressureGauge " << pressureGauge_
+            << ". Valid options are none and meanZero" << abort(FatalError);
+    }
+
     if
     (
         pressureGradientJacobian_ != "leastSquares"
@@ -349,7 +356,7 @@ void linGeomTotalDispSolid::setPressureScaling()
         << " (scaleMixedPetScFields = " << scaleMixedPetScFields_
         << ", pressureUnknownScale = " << pressureUnknownScaleType_ << ")"
         << nl << "pressureGradientJacobian = " << pressureGradientJacobian_
-        << endl;
+        << ", pressureGauge = " << pressureGauge_ << endl;
 
     if (compactVariational_ && pressureEqnScale_ != 1.0)
     {
@@ -1375,6 +1382,10 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
     ),
     twoMuRef_(1.0),
     pressureEqnScale_(1.0),
+    pressureGauge_
+    (
+        solidModelDict().lookupOrDefault<word>("pressureGauge", "none")
+    ),
     pressureGradientJacobian_
     (
         solidModelDict().lookupOrDefault<word>
@@ -2126,6 +2137,14 @@ label linGeomTotalDispSolid::formResidual
 
         // Make residual extensive
         pressureResidual *= mesh.V();
+
+        if (pressureGauge_ == "meanZero")
+        {
+            // V_P*mean(p)/(2 mu_ref): pins the constant-pressure mode
+            const scalar pMean =
+                gSum(p.primitiveField()*mesh.V())/gSum(mesh.V());
+            pressureResidual += mesh.V()*pMean/twoMuRef_;
+        }
 
         if (!compactVariational_ && pressureEqnScale_ != 1.0)
         {

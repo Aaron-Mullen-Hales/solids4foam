@@ -155,6 +155,14 @@ class linGeomTotalDispSolid
         scalar twoMuRef_;
         scalar pressureEqnScale_;
 
+        //- Optional pressure gauge for problems whose boundary conditions
+        //  leave the mean pressure determined only by the -p/kappa term
+        //  (displacement prescribed on the whole boundary): pressureGauge
+        //  none (default) | meanZero adds V_P*mean(p)/(2 mu_ref) to every
+        //  pressure equation, which lifts the constant-pressure mode from
+        //  V/kappa to about V/(2 mu) and drives mean(p) towards zero
+        const word pressureGauge_;
+
         //- Approximate Jacobian of the -grad(p) term in the momentum rows:
         //  leastSquares (default, the least-squares gradient stencil) or
         //  Gauss (the face-interpolation stencil that the residual's
