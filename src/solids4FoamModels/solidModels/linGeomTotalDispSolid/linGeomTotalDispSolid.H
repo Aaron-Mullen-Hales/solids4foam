@@ -67,6 +67,15 @@ class linGeomTotalDispSolid
 {
     // Private data
 
+        //- Mixed formulation: implicit stiffness factor c in impK = c*mu,
+        //  keyword mixedImplicitStiffness: fourThirdsMu (default, c = 4/3,
+        //  the deviatoric scalar-Laplacian surrogate) or twoMu (c = 2, the
+        //  value of the mixed paper branch fix-solid-pressure). impK enters
+        //  the momentum stabilisation and rAUf, hence the discrete solution
+        //  Declared before impK_: members are initialised in declaration
+        //  order and impK_ reads it
+        const word mixedImplicitStiffness_;
+
         //- Implicit stiffness; coefficient of the Laplacian term
         //  The value of this term only affects convergence and not the answer
         //  In the case of Hookean elasticity, (2*mu + lambda) is the optimum
@@ -131,6 +140,27 @@ class linGeomTotalDispSolid
         //- Print mechanics and reconstruction block norms
         const Switch reportCompactResidualNorms_;
 
+        //- Mixed formulation algebraic scaling (ported from the mixed paper
+        //  branch; no effect on the converged solution):
+        //  scaleMixedPetScFields (default false here, true in the paper
+        //  branch) stores the pressure unknown as pHat = p/pressureUnknownScale
+        //  (twoMu | user | scalar | none); pressureScaleByTwoMu (default false
+        //  here, true there) and pressureScaleFactor (default 1) scale the
+        //  pressure-equation rows of the low-order and least-squares paths
+        const Switch scaleMixedPetScFields_;
+        const word pressureUnknownScaleType_;
+        scalar pressureUnknownScale_;
+        const scalar pressureScaleFactor_;
+        const Switch pressureScaleByTwoMu_;
+        scalar twoMuRef_;
+        scalar pressureEqnScale_;
+
+        //- Approximate Jacobian of the -grad(p) term in the momentum rows:
+        //  leastSquares (default, the least-squares gradient stencil) or
+        //  Gauss (the face-interpolation stencil that the residual's
+        //  div(p I) actually uses; the paper branch's choice)
+        const word pressureGradientJacobian_;
+
         //- Number of unknowns per cell, used by PETSc SNES solver
         const label blockSize_;
 
@@ -168,6 +198,13 @@ class linGeomTotalDispSolid
             const volScalarField& p,
             CompactListList<symmTensor>& sigmaQuad
         ) const;
+
+        //- Copy the pressure unknown from x into p (p = scale*pHat) and the
+        //  compact pressure coefficients, if any; correct the BCs of p
+        void extractPressure(const Vec x, volScalarField& p);
+
+        //- Compute the mixed-formulation scaling constants
+        void setPressureScaling();
 
         //- Value at a point of the pressure reconstruction of one cell
         scalar reconstructedPressure

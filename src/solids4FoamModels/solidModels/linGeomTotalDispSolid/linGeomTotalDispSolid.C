@@ -266,6 +266,121 @@ void linGeomTotalDispSolid::applyQuadraturePressure
 }
 
 
+void linGeomTotalDispSolid::setPressureScaling()
+{
+    if
+    (
+        mixedImplicitStiffness_ != "twoMu"
+     && mixedImplicitStiffness_ != "fourThirdsMu"
+    )
+    {
+        FatalErrorInFunction
+            << "Unknown mixedImplicitStiffness " << mixedImplicitStiffness_
+            << ". Valid options are fourThirdsMu and twoMu"
+            << abort(FatalError);
+    }
+
+    if
+    (
+        pressureGradientJacobian_ != "leastSquares"
+     && pressureGradientJacobian_ != "Gauss"
+    )
+    {
+        FatalErrorInFunction
+            << "Unknown pressureGradientJacobian " << pressureGradientJacobian_
+            << ". Valid options are leastSquares and Gauss"
+            << abort(FatalError);
+    }
+
+    // Volume-weighted average of 2*mu (the paper branch averages impK,
+    // which is 2*mu there)
+    const scalarField twoMu
+    (
+        2.0*mechanical().shearModulus()().primitiveField()
+    );
+    twoMuRef_ = gSum(twoMu*mesh().V())/gSum(mesh().V());
+
+    pressureEqnScale_ =
+        pressureScaleFactor_*(pressureScaleByTwoMu_ ? twoMuRef_ : 1.0);
+
+    pressureUnknownScale_ = 1.0;
+    if (scaleMixedPetScFields_)
+    {
+        if
+        (
+            pressureUnknownScaleType_ == "twoMu"
+         || pressureUnknownScaleType_ == "2mu"
+        )
+        {
+            pressureUnknownScale_ = twoMuRef_;
+        }
+        else if
+        (
+            pressureUnknownScaleType_ == "user"
+         || pressureUnknownScaleType_ == "scalar"
+        )
+        {
+            pressureUnknownScale_ =
+                readScalar(solidModelDict().lookup("pressureUnknownScaleValue"));
+        }
+        else if (pressureUnknownScaleType_ != "none")
+        {
+            FatalErrorInFunction
+                << "Unknown pressureUnknownScale " << pressureUnknownScaleType_
+                << nl << "Valid options are twoMu, user, scalar, none"
+                << abort(FatalError);
+        }
+
+        if (pressureUnknownScale_ <= VSMALL)
+        {
+            FatalErrorInFunction
+                << "pressureUnknownScale must be positive, found "
+                << pressureUnknownScale_ << abort(FatalError);
+        }
+    }
+
+    Info<< "Mixed formulation: impK = "
+        << (mixedImplicitStiffness_ == "twoMu" ? "2" : "(4/3)") << "*mu"
+        << ", pressureEqnScale = " << pressureEqnScale_
+        << " (pressureScaleFactor = " << pressureScaleFactor_
+        << ", pressureScaleByTwoMu = " << pressureScaleByTwoMu_
+        << ", 2*mu = " << twoMuRef_ << ")" << nl
+        << "PETSc pressure unknown scale = " << pressureUnknownScale_
+        << " (scaleMixedPetScFields = " << scaleMixedPetScFields_
+        << ", pressureUnknownScale = " << pressureUnknownScaleType_ << ")"
+        << nl << "pressureGradientJacobian = " << pressureGradientJacobian_
+        << endl;
+
+    if (compactVariational_ && pressureEqnScale_ != 1.0)
+    {
+        Info<< "    (the compact path keeps its own row scaling E_ref/F_ref "
+            << "for the pressure rows; pressureEqnScale is not applied)"
+            << endl;
+    }
+}
+
+
+#ifdef USE_PETSC
+void linGeomTotalDispSolid::extractPressure
+(
+    const Vec x,
+    volScalarField& p
+)
+{
+    scalarField& pI = p;
+    foamPetscSnesHelper::ExtractFieldComponents<scalar>
+    (
+        x, pI, blockSize_ - 1
+    );
+    if (pressureUnknownScale_ != 1.0)
+    {
+        pI *= pressureUnknownScale_;
+    }
+    p.correctBoundaryConditions();
+}
+#endif
+
+
 void linGeomTotalDispSolid::setReconstructedPressureBoundaryValues
 (
     volScalarField& p
@@ -410,6 +525,10 @@ void linGeomTotalDispSolid::extractCompactCoefficients(const Vec x)
             compactPressureCoefficients_[coeffI],
             compactPressureOffset() + coeffI
         );
+        if (pressureUnknownScale_ != 1.0)
+        {
+            compactPressureCoefficients_[coeffI] *= pressureUnknownScale_;
+        }
     }
 }
 
@@ -963,17 +1082,8 @@ bool linGeomTotalDispSolid::evolveSnes()
 
     if (solvePressure())
     {
-        // Map the PETSc solution to the p field
-        // p is located in the 4th component
-        scalarField& pI = p();
-        foamPetscSnesHelper::ExtractFieldComponents<scalar>
-        (
-            foamPetscSnesHelper::solution(),
-            pI,
-            blockSize_ - 1 // Location of p component
-        );
-
-        p().correctBoundaryConditions();
+        // Map the PETSc solution to the p field (p = scale*pHat)
+        extractPressure(foamPetscSnesHelper::solution(), p());
         setReconstructedPressureBoundaryValues(p());
     }
 
@@ -1157,15 +1267,27 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         solidModelDict().lookupOrDefault<Switch>("stopOnPetscError", true),
         bool(solutionAlg() == solutionAlgorithm::PETSC_SNES)
     ),
+    mixedImplicitStiffness_
+    (
+        solidModelDict().lookupOrDefault<word>
+        (
+            "mixedImplicitStiffness", "fourThirdsMu"
+        )
+    ),
     impK_
     (
-        // Note: for the mixed displacement-pressure formulation, the implicit
-        // stiffness is the scalar Laplacian surrogate for div(dev(sigma)),
-        // which is mu*lap(D) + (1/3)*mu*grad(div(D)), i.e. (4/3)*mu.
-        // This matches tangentRequest::scalarDeviatoric in the
-        // mechanicalConstitutiveLaw framework
+        // Note: for the mixed displacement-pressure formulation, the default
+        // implicit stiffness is the scalar Laplacian surrogate for
+        // div(dev(sigma)), which is mu*lap(D) + (1/3)*mu*grad(div(D)), i.e.
+        // (4/3)*mu. This matches tangentRequest::scalarDeviatoric in the
+        // mechanicalConstitutiveLaw framework. mixedImplicitStiffness twoMu
+        // selects 2*mu, as in the mixed paper branch
         solvePressure()
-      ? (4.0/3.0)*mechanical().shearModulus()
+      ? (
+            mixedImplicitStiffness_ == "twoMu"
+          ? 2.0*mechanical().shearModulus()
+          : (4.0/3.0)*mechanical().shearModulus()
+        )
       : mechanical().impK()
     ),
     impKf_(fvc::interpolate(impK_)),
@@ -1232,6 +1354,32 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         (
             "reportCompactResidualNorms",
             false
+        )
+    ),
+    scaleMixedPetScFields_
+    (
+        solidModelDict().lookupOrDefault<Switch>("scaleMixedPetScFields", false)
+    ),
+    pressureUnknownScaleType_
+    (
+        solidModelDict().lookupOrDefault<word>("pressureUnknownScale", "twoMu")
+    ),
+    pressureUnknownScale_(1.0),
+    pressureScaleFactor_
+    (
+        solidModelDict().lookupOrDefault<scalar>("pressureScaleFactor", 1.0)
+    ),
+    pressureScaleByTwoMu_
+    (
+        solidModelDict().lookupOrDefault<Switch>("pressureScaleByTwoMu", false)
+    ),
+    twoMuRef_(1.0),
+    pressureEqnScale_(1.0),
+    pressureGradientJacobian_
+    (
+        solidModelDict().lookupOrDefault<word>
+        (
+            "pressureGradientJacobian", "leastSquares"
         )
     ),
     blockSize_(calcBlockSize()),
@@ -1407,6 +1555,8 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
 
         // Ensure p is created
         p();
+
+        setPressureScaling();
     }
 
     if (predictor_)
@@ -1657,7 +1807,7 @@ label linGeomTotalDispSolid::initialiseSolution(Vec& x)
     {
         foamPetscSnesHelper::InsertFieldComponents<scalar>
         (
-            p().primitiveField(),
+            scalarField(p().primitiveField()/pressureUnknownScale_),
             x,
             blockSize_ - 1
         );
@@ -1666,7 +1816,11 @@ label linGeomTotalDispSolid::initialiseSolution(Vec& x)
         {
             foamPetscSnesHelper::InsertFieldComponents<scalar>
             (
-                compactPressureCoefficients_[coeffI],
+                scalarField
+                (
+                    compactPressureCoefficients_[coeffI]
+                   /pressureUnknownScale_
+                ),
                 x,
                 compactPressureOffset() + coeffI
             );
@@ -1748,12 +1902,7 @@ label linGeomTotalDispSolid::formResidual
             // Mixed formulation: the pressure unknown replaces the
             // volumetric stress at every mechanics quadrature point
             volScalarField& p = const_cast<volScalarField&>(this->p());
-            scalarField& pI = p;
-            foamPetscSnesHelper::ExtractFieldComponents<scalar>
-            (
-                x, pI, blockSize_ - 1
-            );
-            p.correctBoundaryConditions();
+            extractPressure(x, p);
 
             applyQuadraturePressure(p, sigmaQuad());
         }
@@ -1777,12 +1926,7 @@ label linGeomTotalDispSolid::formResidual
             // Mixed formulation: the pressure unknown replaces the
             // volumetric stress at every mechanics quadrature point
             volScalarField& p = const_cast<volScalarField&>(this->p());
-            scalarField& pI = p;
-            foamPetscSnesHelper::ExtractFieldComponents<scalar>
-            (
-                x, pI, blockSize_ - 1
-            );
-            p.correctBoundaryConditions();
+            extractPressure(x, p);
 
             applyQuadraturePressure(p, sigmaQuad());
         }
@@ -1808,16 +1952,9 @@ label linGeomTotalDispSolid::formResidual
 
     if (solvePressure())
     {
-        // Copy x into the p field
+        // Copy x into the p field (p = scale*pHat)
         volScalarField& p = const_cast<volScalarField&>(this->p());
-        scalarField& pI = p;
-        foamPetscSnesHelper::ExtractFieldComponents<scalar>
-        (
-            x, pI, blockSize_ - 1
-        );
-
-        // Enforce the boundary conditions
-        p.correctBoundaryConditions();
+        extractPressure(x, p);
         setReconstructedPressureBoundaryValues(p);
 
         // Replace the pressure component of stress
@@ -1946,6 +2083,12 @@ label linGeomTotalDispSolid::formResidual
 
         // Make residual extensive
         pressureResidual *= mesh.V();
+
+        if (!compactVariational_ && pressureEqnScale_ != 1.0)
+        {
+            // Physical row scaling of the pressure equation
+            pressureResidual *= pressureEqnScale_;
+        }
 
         if (compactVariational_)
         {
@@ -2105,16 +2248,12 @@ label linGeomTotalDispSolid::insertPressureJacobian
 {
     volVectorField& D = const_cast<volVectorField&>(this->D());
 
-    // Copy x into the p field
+    // Copy x into the p field (p = scale*pHat)
     volScalarField& p = const_cast<volScalarField&>(this->p());
-    scalarField& pI = p;
-    foamPetscSnesHelper::ExtractFieldComponents<scalar>
-    (
-        x, pI, blockSize_ - 1
-    );
+    extractPressure(x, p);
 
-    // Enforce the boundary conditions
-    p.correctBoundaryConditions();
+    // Columns of the pressure unknown carry its scale
+    const scalar pScale = pressureUnknownScale_;
 
     {
         // Dimensional consistency factor
@@ -2141,9 +2280,9 @@ label linGeomTotalDispSolid::insertPressureJacobian
           + one*pressureStabilisation().scalarJacobian(p, &rAUf())
         );
 
-        if (pressureRowScale != 1.0)
+        if (pressureRowScale*pScale != 1.0)
         {
-            approxPressureJ *= pressureRowScale;
+            approxPressureJ *= pressureRowScale*pScale;
         }
 
         // Insert the pressure equation
@@ -2168,16 +2307,32 @@ label linGeomTotalDispSolid::insertPressureJacobian
 
     // Insert p-in-D term
     // Insert "-grad(p)" (equivalent to "-div(p*I)") into the D equation
-    foamPetscSnesHelper::InsertFvmGradIntoPETScMatrix
-    (
-        p,
-        jac,
-        0,                          // row offset
-        blockSize_ - 1,             // column offset
-        solidModel::twoD() ? 2 : 3, // number of scalar equations to insert
-        true,                       // flipSign
-        momentumRowScale
-    );
+    if (pressureGradientJacobian_ == "Gauss")
+    {
+        // Face-interpolation (Gauss) stencil, consistent with the residual
+        foamPetscSnesHelper::InsertFvmGradPGaussIntoPETScMatrix
+        (
+            p,
+            jac,
+            0,                          // row offset
+            blockSize_ - 1,             // column offset
+            solidModel::twoD() ? 2 : 3, // number of D components
+            momentumRowScale*pScale
+        );
+    }
+    else
+    {
+        foamPetscSnesHelper::InsertFvmGradIntoPETScMatrix
+        (
+            p,
+            jac,
+            0,                          // row offset
+            blockSize_ - 1,             // column offset
+            solidModel::twoD() ? 2 : 3, // number of scalar equations
+            true,                       // flipSign
+            momentumRowScale*pScale
+        );
+    }
 
     return 0;
 }
@@ -2257,7 +2412,7 @@ label linGeomTotalDispSolid::formJacobian
                     compactPressureReconstruction(),
                     compactPressureOffset(),
                     1,
-                    1.0/compactFRef_,
+                    pressureUnknownScale_/compactFRef_,
                     false
                 );
             }
@@ -2276,7 +2431,7 @@ label linGeomTotalDispSolid::formJacobian
 
     if (solvePressure())
     {
-        insertPressureJacobian(jac, x, 1.0, 1.0);
+        insertPressureJacobian(jac, x, 1.0, pressureEqnScale_);
     }
 
     if (highOrderJacobian())
