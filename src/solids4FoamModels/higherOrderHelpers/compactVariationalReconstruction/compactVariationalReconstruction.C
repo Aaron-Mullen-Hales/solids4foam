@@ -247,6 +247,7 @@ compactVariationalReconstruction::compactVariationalReconstruction
     variationalQuadrature_(mesh, polynomialOrder_, 2*polynomialOrder_),
     halfWidths_(mesh.nCells(), vector::zero),
     cellMoments_(mesh.nCells()),
+    attachedVectorStatePtr_(nullptr),
     unusedStencilPtr_(),
     unusedFaceStencilPtr_(),
     unusedFaceCoeffsPtr_()
@@ -1066,11 +1067,24 @@ scalar compactVariationalReconstruction::valueAtPoint
 
 vector compactVariationalReconstruction::valueAtPoint
 (
-    const volVectorField&,
-    const label,
-    const point&
+    const volVectorField& vf,
+    const label cellID,
+    const point& x
 ) const
 {
+    if (attachedVectorStatePtr_)
+    {
+        // Valid for the field whose coefficients are attached, i.e. the
+        // displacement unknown of the owning solid model
+        return polynomialValue
+        (
+            vf.primitiveField(),
+            *attachedVectorStatePtr_,
+            cellID,
+            x
+        );
+    }
+
     FatalErrorInFunction
         << "Use polynomialValue with explicit algebraic coefficients for "
         << typeName << abort(FatalError);

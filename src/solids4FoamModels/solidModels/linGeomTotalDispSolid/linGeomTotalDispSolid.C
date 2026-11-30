@@ -1297,6 +1297,10 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             compactPressureCoefficients_[coeffI] = 0.0;
         }
 
+        // Let generic users of the reconstruction interface (function
+        // objects) evaluate the displacement polynomial
+        compactReconstruction().attachState(compactCoefficients_);
+
         const compactVariationalReconstruction& reconstruction =
             compactReconstruction();
 

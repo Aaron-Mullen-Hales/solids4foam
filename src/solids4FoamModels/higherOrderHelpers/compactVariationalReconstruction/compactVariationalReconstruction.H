@@ -100,6 +100,12 @@ private:
     //  monomial in exponents_ order
     mutable List<basisList> cellMoments_;
 
+    //- Displacement coefficient state attached by its owner (the solid
+    //  model), so that generic consumers of the leastSquaresScheme
+    //  interface, e.g. function objects, can evaluate the displacement
+    //  polynomial. Null when no state is attached
+    mutable const List<vectorField>* attachedVectorStatePtr_;
+
     //- Never constructed: return targets after deliberate NotImplemented
     mutable autoPtr<leastSquaresStencil> unusedStencilPtr_;
     mutable autoPtr<CompactListList<label>> unusedFaceStencilPtr_;
@@ -202,6 +208,13 @@ public:
     const List<FixedList<label, 2>>& exponents() const
     {
         return exponents_;
+    }
+
+    //- Attach the displacement coefficient state. The caller keeps
+    //  ownership and must keep the list alive
+    void attachState(const List<vectorField>& coefficients) const
+    {
+        attachedVectorStatePtr_ = &coefficients;
     }
 
     //- Mechanics quadrature only
