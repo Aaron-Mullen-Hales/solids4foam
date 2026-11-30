@@ -117,6 +117,11 @@ class linGeomTotalDispSolid
         //- Fixed force scale used for all compact residual blocks
         const scalar compactFRef_;
 
+        //- Mixed compact formulation only: drop the pressure-stabilisation
+        //  flux on boundary faces where p is not prescribed. Default false,
+        //  which keeps the existing low-order boundary treatment
+        const Switch zeroPressureStabBoundaryFlux_;
+
         //- Print mechanics and reconstruction block norms
         const Switch reportCompactResidualNorms_;
 

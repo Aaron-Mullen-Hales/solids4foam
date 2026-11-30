@@ -1109,6 +1109,14 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         )
     ),
     compactFRef_(compactERef_*compactURef_),
+    zeroPressureStabBoundaryFlux_
+    (
+        solidModelDict().lookupOrDefault<Switch>
+        (
+            "zeroPressureStabilisationBoundaryFlux",
+            false
+        )
+    ),
     reportCompactResidualNorms_
     (
         solidModelDict().lookupOrDefault<Switch>
@@ -1738,10 +1746,45 @@ label linGeomTotalDispSolid::formResidual
                 meanGradD
             );
 
+            tmp<volScalarField> tStabilisation;
+
+            if (zeroPressureStabBoundaryFlux_)
+            {
+                // The stabilisation flux compares the compact normal
+                // gradient with the interpolated cell gradient. On a
+                // boundary face the former comes from the boundary
+                // condition of p (zero for zeroGradient) and the difference
+                // is not a truncation error: remove it
+                surfaceScalarField stabFlux
+                (
+                    rAUf()*mesh.magSf()*pressureStabilisation().faceScalar()
+                );
+
+                forAll(stabFlux.boundaryField(), patchI)
+                {
+                    if (!p.boundaryField()[patchI].fixesValue())
+                    {
+                        stabFlux.boundaryFieldRef()[patchI] = 0.0;
+                    }
+                }
+
+                tStabilisation = fvc::div(stabFlux);
+            }
+            else
+            {
+                tStabilisation = tmp<volScalarField>
+                (
+                    new volScalarField
+                    (
+                        pressureStabilisation().cellScalar(&rAUf(), true)
+                    )
+                );
+            }
+
             const volScalarField volumetric
             (
               - p*rKappa_
-              + pressureStabilisation().cellScalar(&rAUf(), true)*one
+              + tStabilisation()*one
             );
 
             pressureResidual = volumetric.primitiveField() - tr(meanGradD);
