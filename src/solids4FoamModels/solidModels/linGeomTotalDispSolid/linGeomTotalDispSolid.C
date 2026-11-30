@@ -1779,7 +1779,50 @@ label linGeomTotalDispSolid::initialiseSolution(Vec& x)
     const label error =
         foamPetscSnesHelper::initialiseSolution(x, mesh(), blockSize_);
 
-    if (error || !compactVariational_)
+    if (error)
+    {
+        return error;
+    }
+
+    if
+    (
+        !compactVariational_
+     && solidModelDict().lookupOrDefault<Switch>
+        (
+            "initialiseSolutionFromFields", false
+        )
+    )
+    {
+        // Research option: start SNES from the D (and p) fields of the start
+        // time instead of zero, e.g. to evaluate this discretisation's
+        // residual at a solution computed elsewhere (default false)
+        foamPetscSnesHelper::InsertFieldComponents<vector>
+        (
+            D().primitiveField(),
+            x,
+            0,
+            solidModel::twoD()
+          ? makeList<label>({0, 1})
+          : makeList<label>({0, 1, 2})
+        );
+
+        if (solvePressure())
+        {
+            foamPetscSnesHelper::InsertFieldComponents<scalar>
+            (
+                scalarField(p().primitiveField()/pressureUnknownScale_),
+                x,
+                blockSize_ - 1
+            );
+        }
+
+        Info<< "initialiseSolutionFromFields: SNES starts from the D"
+            << (solvePressure() ? " and p" : "") << " fields" << endl;
+
+        return 0;
+    }
+
+    if (!compactVariational_)
     {
         return error;
     }
