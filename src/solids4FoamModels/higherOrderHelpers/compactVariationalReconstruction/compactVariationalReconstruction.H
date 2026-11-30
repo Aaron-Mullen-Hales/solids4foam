@@ -112,10 +112,41 @@ private:
     void calculateCellGeometry() const;
 
     //- Check coefficient/state sizes
+    template<class Type>
     void checkState
     (
-        const vectorField& cellAverages,
-        const List<vectorField>& coefficients
+        const Field<Type>& cellAverages,
+        const List<Field<Type>>& coefficients
+    ) const;
+
+    //- Evaluate the polynomial state of a vector or scalar field
+    template<class Type>
+    Type polynomialValueImpl
+    (
+        const Field<Type>& cellAverages,
+        const List<Field<Type>>& coefficients,
+        const label cellI,
+        const point& x
+    ) const;
+
+    //- Residual of the Wang functional for a vector or scalar field. A
+    //  patch whose boundaryValues entry is not set carries no prescribed
+    //  value and contributes no term to the functional
+    template<class Type>
+    void reconstructionResidualImpl
+    (
+        const Field<Type>& cellAverages,
+        const List<Field<Type>>& coefficients,
+        const PtrList<CompactListList<Type>>& boundaryValues,
+        List<Field<Type>>& result
+    ) const;
+
+    //- Dimensionless cell mean of delta_x^m delta_y^n for m+n <= p
+    scalar monomialMean
+    (
+        const label cellI,
+        const label m,
+        const label n
     ) const;
 
     //- Deliberately unavailable LS coefficient operation
@@ -221,6 +252,15 @@ public:
         const point& x
     ) const;
 
+    //- Evaluate the polynomial state of a scalar field, e.g. pressure
+    scalar polynomialValue
+    (
+        const scalarField& cellAverages,
+        const List<scalarField>& coefficients,
+        const label cellI,
+        const point& x
+    ) const;
+
     //- Evaluate gradient of current algebraic polynomial state using the
     //  OpenFOAM convention (grad D)_ij = d_i D_j
     tensor polynomialGradient
@@ -245,6 +285,22 @@ public:
         tensorField& result
     ) const;
 
+    //- Exact cell average of the polynomial gradient of one cell,
+    //  (1/V) int_cell grad D_h dV, from the stored cell moments. It equals
+    //  the cell-centre gradient for p=2 only
+    tensor cellAverageGradient
+    (
+        const List<vectorField>& coefficients,
+        const label cellI
+    ) const;
+
+    //- Fill the exact cell averages of the polynomial gradient
+    void cellAverageGradients
+    (
+        const List<vectorField>& coefficients,
+        tensorField& result
+    ) const;
+
     //- Evaluate the complete reconstruction residual using explicit
     //  per-patch boundary values at VR quadrature points. This form supports
     //  exact mathematical tests without a solver-specific boundary class.
@@ -254,6 +310,24 @@ public:
         const List<vectorField>& coefficients,
         const PtrList<CompactListList<vector>>& boundaryValues,
         List<vectorField>& result
+    ) const;
+
+    //- Scalar-field counterpart, e.g. for a pressure reconstruction
+    void reconstructionResidual
+    (
+        const scalarField& cellAverages,
+        const List<scalarField>& coefficients,
+        const PtrList<CompactListList<scalar>>& boundaryValues,
+        List<scalarField>& result
+    ) const;
+
+    //- Scalar-field residual without prescribed values on any patch: only
+    //  the internal-face jump terms of the functional are present
+    void reconstructionResidual
+    (
+        const scalarField& cellAverages,
+        const List<scalarField>& coefficients,
+        List<scalarField>& result
     ) const;
 
     //- Evaluate the complete residual, obtaining prescribed values through

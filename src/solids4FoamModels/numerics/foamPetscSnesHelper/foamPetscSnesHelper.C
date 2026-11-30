@@ -1002,7 +1002,8 @@ label foamPetscSnesHelper::InsertFvmGradIntoPETScMatrix
     const label rowOffset,
     const label colOffset,
     const label nScalarEqns,
-    const bool flipSign
+    const bool flipSign,
+    const scalar scale
 ) const
 {
     // Get reference to least square vectors
@@ -1017,7 +1018,7 @@ label foamPetscSnesHelper::InsertFvmGradIntoPETScMatrix
 
     const scalarField& VI = mesh.V();
 
-    const scalar sign = flipSign ? -1.0 : 1.0;
+    const scalar sign = (flipSign ? -1.0 : 1.0)*scale;
 
     // Get the blockSize
     label blockSize;
@@ -1599,12 +1600,13 @@ label foamPetscSnesHelper::InsertFvmDivUIntoPETScMatrix
     const label rowOffset,
     const label colOffset,
     const label nScalarEqns,
-    const bool flipSign
+    const bool flipSign,
+    const scalar scale
 ) const
 {
     // Take references for efficiency and brevity
     const fvMesh& mesh = p.mesh();
-    const scalar sign = flipSign ? -1 : 1;
+    const scalar sign = (flipSign ? -1.0 : 1.0)*scale;
 
     for (label cmptI = 0; cmptI < 3; ++cmptI)
     {

@@ -196,10 +196,11 @@ void compactVariationalReconstruction::calculateCellGeometry() const
 }
 
 
+template<class Type>
 void compactVariationalReconstruction::checkState
 (
-    const vectorField& cellAverages,
-    const List<vectorField>& coefficients
+    const Field<Type>& cellAverages,
+    const List<Field<Type>>& coefficients
 ) const
 {
     if (cellAverages.size() != mesh_.nCells())
@@ -385,6 +386,27 @@ compactVariationalReconstruction::basisRows
 }
 
 
+template<class Type>
+Type compactVariationalReconstruction::polynomialValueImpl
+(
+    const Field<Type>& cellAverages,
+    const List<Field<Type>>& coefficients,
+    const label cellI,
+    const point& x
+) const
+{
+    checkState(cellAverages, coefficients);
+    const basisList phi = basisValues(cellI, x);
+
+    Type value = cellAverages[cellI];
+    forAll(coefficients, coeffI)
+    {
+        value += coefficients[coeffI][cellI]*phi[coeffI];
+    }
+    return value;
+}
+
+
 vector compactVariationalReconstruction::polynomialValue
 (
     const vectorField& cellAverages,
@@ -393,15 +415,19 @@ vector compactVariationalReconstruction::polynomialValue
     const point& x
 ) const
 {
-    checkState(cellAverages, coefficients);
-    const basisList phi = basisValues(cellI, x);
+    return polynomialValueImpl(cellAverages, coefficients, cellI, x);
+}
 
-    vector value = cellAverages[cellI];
-    forAll(coefficients, coeffI)
-    {
-        value += coefficients[coeffI][cellI]*phi[coeffI];
-    }
-    return value;
+
+scalar compactVariationalReconstruction::polynomialValue
+(
+    const scalarField& cellAverages,
+    const List<scalarField>& coefficients,
+    const label cellI,
+    const point& x
+) const
+{
+    return polynomialValueImpl(cellAverages, coefficients, cellI, x);
 }
 
 
@@ -533,12 +559,121 @@ void compactVariationalReconstruction::cellGradients
 }
 
 
-void compactVariationalReconstruction::reconstructionResidual
+scalar compactVariationalReconstruction::monomialMean
 (
-    const vectorField& cellAverages,
+    const label cellI,
+    const label m,
+    const label n
+) const
+{
+    if (m < 0 || n < 0)
+    {
+        return 0.0;
+    }
+
+    if (m + n == 0)
+    {
+        return 1.0;
+    }
+
+    if (m + n == 1)
+    {
+        // mesh.C() is the volume centroid
+        return 0.0;
+    }
+
+    forAll(exponents_, coeffI)
+    {
+        if (exponents_[coeffI][0] == m && exponents_[coeffI][1] == n)
+        {
+            return cellMoments_[cellI][coeffI];
+        }
+    }
+
+    FatalErrorInFunction
+        << "No stored cell moment for delta_x^" << m << " delta_y^" << n
+        << abort(FatalError);
+
+    return 0.0;
+}
+
+
+tensor compactVariationalReconstruction::cellAverageGradient
+(
     const List<vectorField>& coefficients,
-    const PtrList<CompactListList<vector>>& boundaryValues,
-    List<vectorField>& result
+    const label cellI
+) const
+{
+    if (coefficients.size() != nCoefficients_)
+    {
+        FatalErrorInFunction
+            << "Expected " << nCoefficients_ << " coefficient fields"
+            << abort(FatalError);
+    }
+
+    const scalar scaleX = halfWidths_[cellI].x();
+    const scalar scaleY = halfWidths_[cellI].y();
+
+    vector duDx = vector::zero;
+    vector duDy = vector::zero;
+
+    // mean(d/dx delta_x^m delta_y^n) = m mean(delta_x^(m-1) delta_y^n)/Dx:
+    // the constant shift of the zero-mean basis has no gradient
+    forAll(exponents_, coeffI)
+    {
+        const label m = exponents_[coeffI][0];
+        const label n = exponents_[coeffI][1];
+        const vector& a = coefficients[coeffI][cellI];
+
+        if (m > 0)
+        {
+            duDx += a*scalar(m)*monomialMean(cellI, m - 1, n)/scaleX;
+        }
+
+        if (n > 0)
+        {
+            duDy += a*scalar(n)*monomialMean(cellI, m, n - 1)/scaleY;
+        }
+    }
+
+    // OpenFOAM convention: (grad D)_ij = d_i D_j
+    tensor gradient = tensor::zero;
+    gradient.xx() = duDx.x();
+    gradient.xy() = duDx.y();
+    gradient.xz() = duDx.z();
+    gradient.yx() = duDy.x();
+    gradient.yy() = duDy.y();
+    gradient.yz() = duDy.z();
+    return gradient;
+}
+
+
+void compactVariationalReconstruction::cellAverageGradients
+(
+    const List<vectorField>& coefficients,
+    tensorField& result
+) const
+{
+    if (result.size() != mesh_.nCells())
+    {
+        FatalErrorInFunction
+            << "Expected a tensor for every cell" << abort(FatalError);
+    }
+
+    forAll(result, cellI)
+    {
+        result[cellI] = cellAverageGradient(coefficients, cellI);
+    }
+}
+
+
+template<class Type>
+void compactVariationalReconstruction::reconstructionResidualImpl
+(
+    const Field<Type>& cellAverages,
+    const List<Field<Type>>& coefficients,
+    const PtrList<CompactListList<Type>>& boundaryValues,
+    List<Field<Type>>& result
 ) const
 {
     checkState(cellAverages, coefficients);
@@ -555,7 +690,7 @@ void compactVariationalReconstruction::reconstructionResidual
     forAll(result, coeffI)
     {
         result[coeffI].setSize(mesh_.nCells());
-        result[coeffI] = vector::zero;
+        result[coeffI] = pTraits<Type>::zero;
     }
 
     const CompactListList<point>& points =
@@ -582,7 +717,7 @@ void compactVariationalReconstruction::reconstructionResidual
             const BasisRows rowsN = basisRows(cellN, points[faceI][qI], d, n);
 
             // Jumps of the value and of the weighted normal derivatives
-            FixedList<vector, maxPolynomialOrder + 1> jump(vector::zero);
+            FixedList<Type, maxPolynomialOrder + 1> jump(pTraits<Type>::zero);
             jump[0] = cellAverages[cellP] - cellAverages[cellN];
 
             for (label r = 0; r < nRows; ++r)
@@ -598,8 +733,8 @@ void compactVariationalReconstruction::reconstructionResidual
             const scalar scale = weights[faceI][qI]/d;
             forAll(coefficients, coeffI)
             {
-                vector contributionP = vector::zero;
-                vector contributionN = vector::zero;
+                Type contributionP = pTraits<Type>::zero;
+                Type contributionN = pTraits<Type>::zero;
 
                 for (label r = 0; r < nRows; ++r)
                 {
@@ -615,14 +750,20 @@ void compactVariationalReconstruction::reconstructionResidual
 
     forAll(mesh_.boundary(), patchI)
     {
-        if (isA<emptyFvPatch>(mesh_.boundary()[patchI]))
+        // An unset entry marks a patch without prescribed values: such a
+        // patch contributes no term to the functional (one-sided closure)
+        if
+        (
+            isA<emptyFvPatch>(mesh_.boundary()[patchI])
+         || !boundaryValues.set(patchI)
+        )
         {
             continue;
         }
 
         const labelUList& faceCells = mesh_.boundary()[patchI].faceCells();
         const label start = mesh_.boundaryMesh()[patchI].start();
-        const CompactListList<vector>& patchValues = boundaryValues[patchI];
+        const CompactListList<Type>& patchValues = boundaryValues[patchI];
 
         if (patchValues.size() != faceCells.size())
         {
@@ -648,7 +789,7 @@ void compactVariationalReconstruction::reconstructionResidual
             forAll(points[faceI], qI)
             {
                 const basisList phi = basisValues(cellP, points[faceI][qI]);
-                vector jump = cellAverages[cellP] - patchValues[patchFaceI][qI];
+                Type jump = cellAverages[cellP] - patchValues[patchFaceI][qI];
 
                 forAll(coefficients, coeffI)
                 {
@@ -663,6 +804,65 @@ void compactVariationalReconstruction::reconstructionResidual
             }
         }
     }
+}
+
+
+void compactVariationalReconstruction::reconstructionResidual
+(
+    const vectorField& cellAverages,
+    const List<vectorField>& coefficients,
+    const PtrList<CompactListList<vector>>& boundaryValues,
+    List<vectorField>& result
+) const
+{
+    reconstructionResidualImpl
+    (
+        cellAverages,
+        coefficients,
+        boundaryValues,
+        result
+    );
+}
+
+
+void compactVariationalReconstruction::reconstructionResidual
+(
+    const scalarField& cellAverages,
+    const List<scalarField>& coefficients,
+    const PtrList<CompactListList<scalar>>& boundaryValues,
+    List<scalarField>& result
+) const
+{
+    reconstructionResidualImpl
+    (
+        cellAverages,
+        coefficients,
+        boundaryValues,
+        result
+    );
+}
+
+
+void compactVariationalReconstruction::reconstructionResidual
+(
+    const scalarField& cellAverages,
+    const List<scalarField>& coefficients,
+    List<scalarField>& result
+) const
+{
+    // No prescribed values on any patch
+    const PtrList<CompactListList<scalar>> noBoundaryValues
+    (
+        mesh_.boundary().size()
+    );
+
+    reconstructionResidualImpl
+    (
+        cellAverages,
+        coefficients,
+        noBoundaryValues,
+        result
+    );
 }
 
 
