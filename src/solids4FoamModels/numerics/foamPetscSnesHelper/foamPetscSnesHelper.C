@@ -35,6 +35,114 @@ License
 
 // * * * * * * * * * * * * * * External Functions  * * * * * * * * * * * * * //
 
+namespace
+{
+    // Research diagnostic, enabled by the PETSc option
+    //     -s4f_check_residual [n]
+    // (default n = 1): for the first n residual evaluations, check that the
+    // residual is a deterministic, history-independent and affine function
+    // of the PETSc state x. With v a fixed pseudo-random direction scaled
+    // to 1e-3 (|x| + 1)/|v|, it prints
+    //     repeat    = |F(x)_2nd call - F(x)| / |F(x)|
+    //     history   = |F(x) after evaluating F(x + v) - F(x)| / |F(x)|
+    //     nonlinear = |F(x+v) + F(x-v) - 2 F(x)| / |F(x+v) - F(x-v)|
+    // All three are round-off for a linear problem whose residual depends
+    // on x only. The last call is F(x), so the solid model state is left
+    // consistent with x. Off by default; no effect on the solve.
+    bool s4fCheckingResidual = false;
+    PetscInt s4fResidualChecksDone = 0;
+
+    PetscErrorCode s4fCheckResidual
+    (
+        appCtxfoamPetscSnesHelper* user,
+        Vec x,
+        Vec f
+    )
+    {
+        PetscBool flg = PETSC_FALSE;
+        PetscInt nChecks = 1;
+        PetscCall(PetscOptionsGetInt(NULL, NULL, "-s4f_check_residual", &nChecks, &flg));
+        if (!flg || s4fCheckingResidual || s4fResidualChecksDone >= nChecks)
+        {
+            return 0;
+        }
+        s4fCheckingResidual = true;
+        ++s4fResidualChecksDone;
+
+        Vec f2, fp, fm, xp, v;
+        PetscCall(VecDuplicate(f, &f2));
+        PetscCall(VecDuplicate(f, &fp));
+        PetscCall(VecDuplicate(f, &fm));
+        PetscCall(VecDuplicate(x, &xp));
+        PetscCall(VecDuplicate(x, &v));
+
+        PetscRandom rnd;
+        PetscCall(PetscRandomCreate(PETSC_COMM_WORLD, &rnd));
+        PetscCall(PetscRandomSetSeed(rnd, 12345));
+        PetscCall(PetscRandomSeed(rnd));
+        PetscCall(VecSetRandom(v, rnd));
+        PetscCall(VecShift(v, -0.5));
+        PetscCall(PetscRandomDestroy(&rnd));
+
+        PetscReal xNorm, vNorm, fNorm;
+        PetscCall(VecNorm(x, NORM_2, &xNorm));
+        PetscCall(VecNorm(v, NORM_2, &vNorm));
+        PetscCall(VecNorm(f, NORM_2, &fNorm));
+        PetscCall(VecScale(v, 1e-3*(xNorm + 1.0)/vNorm));
+
+        // Repeat at the identical state
+        user->solMod_.formResidual(f2, x);
+        PetscCall(VecAXPY(f2, -1.0, f));
+        PetscReal repeatNorm;
+        PetscCall(VecNorm(f2, NORM_2, &repeatNorm));
+
+        // F(x + v), F(x - v)
+        PetscCall(VecWAXPY(xp, 1.0, v, x));
+        user->solMod_.formResidual(fp, xp);
+        PetscCall(VecWAXPY(xp, -1.0, v, x));
+        user->solMod_.formResidual(fm, xp);
+
+        // F(x) again after the perturbed evaluations
+        user->solMod_.formResidual(f2, x);
+        PetscCall(VecAXPY(f2, -1.0, f));
+        PetscReal historyNorm;
+        PetscCall(VecNorm(f2, NORM_2, &historyNorm));
+
+        // second difference and central difference
+        Vec d2, d1;
+        PetscCall(VecDuplicate(f, &d2));
+        PetscCall(VecDuplicate(f, &d1));
+        PetscCall(VecWAXPY(d2, 1.0, fp, fm));
+        PetscCall(VecAXPY(d2, -2.0, f));
+        PetscCall(VecWAXPY(d1, -1.0, fm, fp));
+        PetscReal d2Norm, d1Norm;
+        PetscCall(VecNorm(d2, NORM_2, &d2Norm));
+        PetscCall(VecNorm(d1, NORM_2, &d1Norm));
+
+        Foam::Info
+            << "s4f_check_residual: |F| = " << fNorm
+            << ", repeat = " << repeatNorm/(fNorm + Foam::VSMALL)
+            << ", history = " << historyNorm/(fNorm + Foam::VSMALL)
+            << ", nonlinear = " << d2Norm/(d1Norm + Foam::VSMALL)
+            << " (|x| = " << xNorm << ", |v| = " << 1e-3*(xNorm + 1.0) << ")"
+            << Foam::endl;
+
+        // Leave the solid model state consistent with x
+        user->solMod_.formResidual(f2, x);
+
+        PetscCall(VecDestroy(&f2));
+        PetscCall(VecDestroy(&fp));
+        PetscCall(VecDestroy(&fm));
+        PetscCall(VecDestroy(&xp));
+        PetscCall(VecDestroy(&v));
+        PetscCall(VecDestroy(&d2));
+        PetscCall(VecDestroy(&d1));
+        s4fCheckingResidual = false;
+        return 0;
+    }
+}
+
+
 PetscErrorCode formResidualFoamPetscSnesHelper
 (
     SNES snes,    // snes object
@@ -80,6 +188,9 @@ PetscErrorCode formResidualFoamPetscSnesHelper
     // Restore the solution and residual vectors
     CHKERRQ(VecRestoreArrayRead(x, &xx));
     CHKERRQ(VecRestoreArray(f, &ff));
+
+    // Optional research diagnostic (-s4f_check_residual)
+    PetscCall(s4fCheckResidual(user, x, f));
 
     PetscFunctionReturn(0);
 }
@@ -1709,8 +1820,55 @@ int foamPetscSnesHelper::solve(const bool returnOnSnesError)
     // Set the snesHasRun flag
     snesHasRun_ = true;
 
+    // Optional timing and PETSc event log (-s4f_log_view): solids4foam does
+    // not finalise PETSc, so the standard -log_view report never appears
+    PetscBool s4fLogView = PETSC_FALSE;
+    PetscOptionsHasName(NULL, NULL, "-s4f_log_view", &s4fLogView);
+    if (s4fLogView)
+    {
+        PetscBool logging = PETSC_FALSE;
+        PetscLogIsActive(&logging);
+        if (!logging)
+        {
+            PetscLogDefaultBegin();
+        }
+    }
+    PetscLogDouble solveStart = 0;
+    PetscTime(&solveStart);
+
     // Solve the nonlinear system
     AssertPETSc(SNESSolve(snes_.s, NULL, x_.v));
+
+    PetscLogDouble solveEnd = 0;
+    PetscTime(&solveEnd);
+    Info<< "s4f timing: SNESSolve wall time = " << solveEnd - solveStart
+        << " s" << endl;
+    if (s4fLogView)
+    {
+        // Print selected event times directly: the standard PetscLogView
+        // report divides by zero flop counts, which OpenFOAM's FPE trap
+        // turns into a crash
+        const char* names[] =
+        {
+            "SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve",
+            "PCSetUp", "PCApply", "MatMult", "KSPGMRESOrthog"
+        };
+        for (const char* name : names)
+        {
+            PetscLogEvent id;
+            if (PetscLogEventGetId(name, &id) != PETSC_SUCCESS)
+            {
+                continue;
+            }
+            PetscEventPerfInfo info;
+            if (PetscLogEventGetPerfInfo(0, id, &info) != PETSC_SUCCESS)
+            {
+                continue;
+            }
+            Info<< "s4f event: " << name << " count = " << info.count
+                << " time = " << info.time << " s" << endl;
+        }
+    }
 
     // Un-load the options file
     PetscOptionsPop();
