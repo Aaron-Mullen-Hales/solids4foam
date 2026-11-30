@@ -66,6 +66,242 @@ linGeomTotalDispSolid::compactReconstruction() const
 }
 
 
+const compactVariationalReconstruction&
+linGeomTotalDispSolid::compactPressureReconstruction() const
+{
+    const leastSquaresScheme& reconstruction = pressureLeastSquares();
+
+    if (!isA<compactVariationalReconstruction>(reconstruction))
+    {
+        FatalErrorInFunction
+            << "Expected pressure reconstruction type "
+            << compactVariationalReconstruction::typeName << ", found "
+            << reconstruction.type() << abort(FatalError);
+    }
+
+    return refCast<const compactVariationalReconstruction>(reconstruction);
+}
+
+
+bool linGeomTotalDispSolid::selectCompactPressure() const
+{
+    if (!compactVariational_ || !solvePressure())
+    {
+        return false;
+    }
+
+    const dictionary& hoDict = solidModelDict().subDict("highOrderCoeffs");
+
+    if (!hoDict.found("pressure"))
+    {
+        // Low-order face pressure: linear interpolation of the cell values
+        return false;
+    }
+
+    const word pressureType(hoDict.subDict("pressure").lookup("type"));
+
+    if (pressureType != compactVariationalReconstruction::typeName)
+    {
+        FatalErrorInFunction
+            << "A " << compactVariationalReconstruction::typeName
+            << " displacement reconstruction supports only a "
+            << compactVariationalReconstruction::typeName
+            << " pressure reconstruction, or no highOrderCoeffs.pressure "
+            << "entry for the linearly interpolated face pressure. Found "
+            << pressureType << abort(FatalError);
+    }
+
+    return true;
+}
+
+
+label linGeomTotalDispSolid::calcBlockSize() const
+{
+    const label nD = solidModel::twoD() ? 2 : 3;
+
+    if (!compactVariational_)
+    {
+        return solvePressure() ? nD + 1 : nD;
+    }
+
+    // [Dx Dy | a1x a1y ... aKx aKy | b1 ... bKp | p]
+    label size = 2*(compactReconstruction().nCoefficients() + 1);
+
+    if (solvePressure())
+    {
+        if (compactPressure_)
+        {
+            size += compactPressureReconstruction().nCoefficients();
+        }
+
+        ++size;
+    }
+
+    return size;
+}
+
+
+label linGeomTotalDispSolid::compactPressureOffset() const
+{
+    return 2*(compactReconstruction().nCoefficients() + 1);
+}
+
+
+void linGeomTotalDispSolid::applyQuadraturePressure
+(
+    const volScalarField& p,
+    CompactListList<symmTensor>& sigmaQuad
+) const
+{
+    const fvMesh& mesh = this->mesh();
+    const CompactListList<point>& points =
+        compactReconstruction().quadrature().faceQuadPoints();
+    const labelUList& owner = mesh.owner();
+    const labelUList& neighbour = mesh.neighbour();
+
+    if (compactPressure_)
+    {
+        // Pressure polynomial evaluated at the mechanics quadrature points:
+        // arithmetic mean of the two traces on internal faces, one-sided
+        // trace on boundary faces
+        const compactVariationalReconstruction& reconstruction =
+            compactPressureReconstruction();
+        const scalarField& pI = p.primitiveField();
+
+        for (label faceI = 0; faceI < mesh.nInternalFaces(); ++faceI)
+        {
+            forAll(points[faceI], qI)
+            {
+                const scalar pQ = 0.5
+                   *(
+                        reconstruction.polynomialValue
+                        (
+                            pI,
+                            compactPressureCoefficients_,
+                            owner[faceI],
+                            points[faceI][qI]
+                        )
+                      + reconstruction.polynomialValue
+                        (
+                            pI,
+                            compactPressureCoefficients_,
+                            neighbour[faceI],
+                            points[faceI][qI]
+                        )
+                    );
+
+                sigmaQuad[faceI][qI] = dev(sigmaQuad[faceI][qI]) - pQ*I;
+            }
+        }
+
+        forAll(mesh.boundary(), patchI)
+        {
+            const labelUList& faceCells = mesh.boundary()[patchI].faceCells();
+            const label start = mesh.boundaryMesh()[patchI].start();
+
+            forAll(faceCells, patchFaceI)
+            {
+                const label faceI = start + patchFaceI;
+
+                forAll(points[faceI], qI)
+                {
+                    const scalar pQ = reconstruction.polynomialValue
+                    (
+                        pI,
+                        compactPressureCoefficients_,
+                        faceCells[patchFaceI],
+                        points[faceI][qI]
+                    );
+
+                    sigmaQuad[faceI][qI] = dev(sigmaQuad[faceI][qI]) - pQ*I;
+                }
+            }
+        }
+    }
+    else
+    {
+        // Existing low-order treatment: one linearly interpolated face value
+        // for all quadrature points of a face; boundary faces take the
+        // boundary condition of p
+        const surfaceScalarField pf(fvc::interpolate(p));
+
+        for (label faceI = 0; faceI < mesh.nInternalFaces(); ++faceI)
+        {
+            forAll(points[faceI], qI)
+            {
+                sigmaQuad[faceI][qI] =
+                    dev(sigmaQuad[faceI][qI]) - pf[faceI]*I;
+            }
+        }
+
+        forAll(mesh.boundary(), patchI)
+        {
+            const scalarField& pPatch = p.boundaryField()[patchI];
+            const label start = mesh.boundaryMesh()[patchI].start();
+
+            forAll(pPatch, patchFaceI)
+            {
+                const label faceI = start + patchFaceI;
+
+                forAll(points[faceI], qI)
+                {
+                    sigmaQuad[faceI][qI] =
+                        dev(sigmaQuad[faceI][qI]) - pPatch[patchFaceI]*I;
+                }
+            }
+        }
+    }
+}
+
+
+void linGeomTotalDispSolid::setCompactPressureBoundaryValues
+(
+    volScalarField& p
+) const
+{
+    if (!compactPressure_)
+    {
+        return;
+    }
+
+    // Boundary-face values of the pressure are not prescribed. Replace the
+    // values supplied by the boundary condition (typically zeroGradient) by
+    // the one-sided trace of the cell polynomial at the face centre, so that
+    // the pressure gradient and the pressure stabilisation see a boundary
+    // value of the same accuracy as the reconstruction
+    const compactVariationalReconstruction& reconstruction =
+        compactPressureReconstruction();
+    const scalarField& pI = p.primitiveField();
+
+    forAll(p.boundaryField(), patchI)
+    {
+        const fvPatch& patch = mesh().boundary()[patchI];
+
+        if (isA<emptyFvPatch>(patch) || p.boundaryField()[patchI].fixesValue())
+        {
+            continue;
+        }
+
+        const labelUList& faceCells = patch.faceCells();
+        const vectorField& faceCentres = patch.Cf();
+        scalarField values(patch.size(), 0.0);
+
+        forAll(values, patchFaceI)
+        {
+            values[patchFaceI] = reconstruction.polynomialValue
+            (
+                pI,
+                compactPressureCoefficients_,
+                faceCells[patchFaceI],
+                faceCentres[patchFaceI]
+            );
+        }
+
+        p.boundaryFieldRef()[patchI] == values;
+    }
+}
+
+
 #ifdef USE_PETSC
 void linGeomTotalDispSolid::extractCompactCoefficients(const Vec x)
 {
@@ -81,13 +317,29 @@ void linGeomTotalDispSolid::extractCompactCoefficients(const Vec x)
             makeList<label>({0, 1})
         );
     }
+
+    forAll(compactPressureCoefficients_, coeffI)
+    {
+        foamPetscSnesHelper::ExtractFieldComponents<scalar>
+        (
+            x,
+            compactPressureCoefficients_[coeffI],
+            compactPressureOffset() + coeffI
+        );
+    }
 }
 
 
-label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
+label linGeomTotalDispSolid::insertCompactCoefficientJacobian
+(
+    Mat jac,
+    const compactVariationalReconstruction& reconstruction,
+    const label firstOffset,
+    const label nComponents,
+    const scalar rowScale,
+    const bool prescribedBoundaryValues
+) const
 {
-    const compactVariationalReconstruction& reconstruction =
-        compactReconstruction();
     const CompactListList<point>& points =
         reconstruction.variationalQuadrature().faceQuadPoints();
     const CompactListList<scalar>& weights =
@@ -97,13 +349,11 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
     const vectorField& centres = mesh().C();
     const vectorField& faceCentres = mesh().faceCentres();
     const vectorField& faceAreas = mesh().faceAreas();
-    const label nD = 2;
     const label nCoeff = reconstruction.nCoefficients();
     const label nRows = reconstruction.polynomialOrder() + 1;
-    const scalar rowScale = compactERef_/compactFRef_;
 
     auto insertBlock =
-    [this, jac, nCoeff, rowScale]
+    [this, jac, nCoeff, rowScale, firstOffset, nComponents]
     (
         const label rowCell,
         const label colCell,
@@ -120,10 +370,12 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
                     rowScale
                    *coefficientBlock[rowCoeff*nCoeff + colCoeff];
 
-                for (label component = 0; component < nD; ++component)
+                for (label component = 0; component < nComponents; ++component)
                 {
-                    const label row = nD*(rowCoeff + 1) + component;
-                    const label col = nD*(colCoeff + 1) + component;
+                    const label row =
+                        firstOffset + nComponents*rowCoeff + component;
+                    const label col =
+                        firstOffset + nComponents*colCoeff + component;
                     values[row*blockSize_ + col] = coefficient;
                 }
             }
@@ -197,6 +449,12 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian(Mat jac) const
         insertBlock(cellP, cellN, APN);
         insertBlock(cellN, cellP, ANP);
         insertBlock(cellN, cellN, ANN);
+    }
+
+    if (!prescribedBoundaryValues)
+    {
+        // No boundary term in the functional: internal-face jumps only
+        return 0;
     }
 
     forAll(mesh().boundary(), patchI)
@@ -620,6 +878,7 @@ bool linGeomTotalDispSolid::evolveSnes()
         );
 
         p().correctBoundaryConditions();
+        setCompactPressureBoundaryValues(p());
     }
 
     // Update gradient of displacement
@@ -632,6 +891,12 @@ bool linGeomTotalDispSolid::evolveSnes()
         );
 
         mechanical().correct(sigma());
+
+        if (solvePressure())
+        {
+            // The volumetric stress is carried by the pressure unknown
+            sigma() = dev(sigma()) - p()*I;
+        }
     }
     else if (highOrderResidual())
     {
@@ -827,6 +1092,13 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
     (
         compactVariational_ ? compactReconstruction().nCoefficients() : 0
     ),
+    compactPressure_(selectCompactPressure()),
+    compactPressureCoefficients_
+    (
+        compactPressure_
+      ? compactPressureReconstruction().nCoefficients()
+      : 0
+    ),
     compactERef_(gAverage(impK_.primitiveField())),
     compactURef_
     (
@@ -845,14 +1117,7 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             false
         )
     ),
-    blockSize_
-    (
-        compactVariational_
-      ? 2*(compactReconstruction().nCoefficients() + 1)
-      : solvePressure()
-      ? label(solidModel::twoD() ? 3 : 4)
-      : label(solidModel::twoD() ? 2 : 3)
-    ),
+    blockSize_(calcBlockSize()),
     ds_
     (
         IOobject
@@ -871,11 +1136,11 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
 
     if (compactVariational_)
     {
-        if (!solidModel::twoD() || solvePressure())
+        if (!solidModel::twoD())
         {
             FatalErrorInFunction
                 << compactVariationalReconstruction::typeName
-                << " currently requires 2-D displacement-only mechanics"
+                << " currently requires 2-D mechanics"
                 << abort(FatalError);
         }
 
@@ -907,6 +1172,12 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         {
             compactCoefficients_[coeffI].setSize(mesh().nCells());
             compactCoefficients_[coeffI] = vector::zero;
+        }
+
+        forAll(compactPressureCoefficients_, coeffI)
+        {
+            compactPressureCoefficients_[coeffI].setSize(mesh().nCells());
+            compactPressureCoefficients_[coeffI] = 0.0;
         }
 
         const compactVariationalReconstruction& reconstruction =
@@ -951,6 +1222,32 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             << "    E_ref = " << compactERef_ << nl
             << "    U_ref = " << compactURef_ << nl
             << "    F_ref = " << compactFRef_ << endl;
+
+        if (solvePressure())
+        {
+            Info<< "Compact variational mixed displacement-pressure state:"
+                << nl
+                << "    [Dx Dy | a1x a1y ... | "
+                << (compactPressure_ ? "b1 ... | " : "") << "p]" << nl
+                << "    pressure offset = " << blockSize_ - 1 << nl
+                << "    face pressure = "
+                << (
+                       compactPressure_
+                     ? "compact variational polynomial"
+                     : "linear interpolation of cell values"
+                   )
+                << endl;
+
+            if (compactPressure_)
+            {
+                Info<< "    pressure polynomialOrder = "
+                    << compactPressureReconstruction().polynomialOrder()
+                    << ", pressure coefficients = "
+                    << compactPressureCoefficients_.size()
+                    << ", first offset = " << compactPressureOffset()
+                    << endl;
+            }
+        }
     }
 
     // Force all required old-time fields to be created
@@ -1235,6 +1532,26 @@ label linGeomTotalDispSolid::initialiseSolution(Vec& x)
         );
     }
 
+    if (solvePressure())
+    {
+        foamPetscSnesHelper::InsertFieldComponents<scalar>
+        (
+            p().primitiveField(),
+            x,
+            blockSize_ - 1
+        );
+
+        forAll(compactPressureCoefficients_, coeffI)
+        {
+            foamPetscSnesHelper::InsertFieldComponents<scalar>
+            (
+                compactPressureCoefficients_[coeffI],
+                x,
+                compactPressureOffset() + coeffI
+            );
+        }
+    }
+
     return 0;
 }
 
@@ -1268,11 +1585,14 @@ label linGeomTotalDispSolid::formResidual
     // Enforce the boundary conditions
     D.correctBoundaryConditions();
 
-    if (solvePressure() && highOrderResidual())
+    if (solvePressure() && highOrderResidual() && !compactVariational_)
     {
         FatalErrorInFunction
                 << "solvePressure must be disbled when using high order "
-                << "residual calculation. Mixed approach not yet supported!"
+                << "residual calculation, unless the displacement "
+                << "reconstruction is "
+                << compactVariationalReconstruction::typeName
+                << ". Mixed approach not yet supported!"
                 << abort(FatalError);
     }
 
@@ -1312,6 +1632,22 @@ label linGeomTotalDispSolid::formResidual
         );
 
         mechanical().correct(gradDQuad(), sigmaQuad());
+
+        if (solvePressure())
+        {
+            // Mixed formulation: the pressure unknown replaces the
+            // volumetric stress at every mechanics quadrature point
+            volScalarField& p = const_cast<volScalarField&>(this->p());
+            scalarField& pI = p;
+            foamPetscSnesHelper::ExtractFieldComponents<scalar>
+            (
+                x, pI, blockSize_ - 1
+            );
+            p.correctBoundaryConditions();
+
+            applyQuadraturePressure(p, sigmaQuad());
+        }
+
         traction = hofvc::surfaceIntegrate(sigmaQuad(), mesh);
     }
     else if (highOrderResidual())
@@ -1357,6 +1693,7 @@ label linGeomTotalDispSolid::formResidual
 
         // Enforce the boundary conditions
         p.correctBoundaryConditions();
+        setCompactPressureBoundaryValues(p);
 
         // Replace the pressure component of stress
         sigma() = dev(sigma()) - p*I;
@@ -1387,15 +1724,71 @@ label linGeomTotalDispSolid::formResidual
         }
 
         // Calculate pressure equation residual
-        scalarField pressureResidual
-        (
-          - p*rKappa_
-          + pressureStabilisation().cellScalar(&rAUf(), true)*one
-          - tr(gradD())
-        );
+        scalarField pressureResidual(mesh.nCells(), 0.0);
+
+        if (compactVariational_)
+        {
+            // The pressure and displacement unknowns are cell averages, so
+            // the volumetric strain is the exact cell average of the
+            // divergence of the cell polynomial
+            tensorField meanGradD(mesh.nCells(), tensor::zero);
+            compactReconstruction().cellAverageGradients
+            (
+                compactCoefficients_,
+                meanGradD
+            );
+
+            const volScalarField volumetric
+            (
+              - p*rKappa_
+              + pressureStabilisation().cellScalar(&rAUf(), true)*one
+            );
+
+            pressureResidual = volumetric.primitiveField() - tr(meanGradD);
+        }
+        else
+        {
+            const volScalarField pressureEqn
+            (
+              - p*rKappa_
+              + pressureStabilisation().cellScalar(&rAUf(), true)*one
+              - tr(gradD())
+            );
+
+            pressureResidual = pressureEqn.primitiveField();
+        }
 
         // Make residual extensive
         pressureResidual *= mesh.V();
+
+        if (compactVariational_)
+        {
+            // Same displacement-like scale as the other compact blocks
+            pressureResidual *= compactERef_/compactFRef_;
+
+            if (compactPressure_)
+            {
+                List<scalarField> pressureReconstructionResidual;
+                compactPressureReconstruction().reconstructionResidual
+                (
+                    p.primitiveField(),
+                    compactPressureCoefficients_,
+                    pressureReconstructionResidual
+                );
+
+                forAll(pressureReconstructionResidual, coeffI)
+                {
+                    pressureReconstructionResidual[coeffI] /= compactFRef_;
+
+                    foamPetscSnesHelper::InsertFieldComponents<scalar>
+                    (
+                        pressureReconstructionResidual[coeffI],
+                        f,
+                        compactPressureOffset() + coeffI
+                    );
+                }
+            }
+        }
 
         // Copy the pressureResidual into the f field as the 4th equation
         foamPetscSnesHelper::InsertFieldComponents<scalar>
@@ -1516,6 +1909,94 @@ label linGeomTotalDispSolid::formResidual
 }
 
 
+label linGeomTotalDispSolid::insertPressureJacobian
+(
+    Mat jac,
+    const Vec x,
+    const scalar momentumRowScale,
+    const scalar pressureRowScale
+)
+{
+    volVectorField& D = const_cast<volVectorField&>(this->D());
+
+    // Copy x into the p field
+    volScalarField& p = const_cast<volScalarField&>(this->p());
+    scalarField& pI = p;
+    foamPetscSnesHelper::ExtractFieldComponents<scalar>
+    (
+        x, pI, blockSize_ - 1
+    );
+
+    // Enforce the boundary conditions
+    p.correctBoundaryConditions();
+
+    {
+        // Dimensional consistency factor
+        const dimensionedScalar one
+        (
+            "one", dimensionSet(-2, 4, 4, 0, 0, 0, 0), 1.0
+        );
+
+        // Compute the positive face-interpolated reciprocal of the approximate
+        // momentum equation diagonal (solid analogue of rAUf), [Pa]
+        {
+            fvVectorMatrix approxMomJ
+            (
+                fvm::laplacian(impKf_, D, "laplacian(DD,D)")
+              - rho()*fvm::d2dt2(D)
+            );
+            approxMomJ.relax();
+            rAUf() = -1.0/(fvc::interpolate(approxMomJ.A())*one);
+        }
+
+        fvScalarMatrix approxPressureJ
+        (
+          - fvm::Sp(rKappa_, p)
+          + one*pressureStabilisation().scalarJacobian(p, &rAUf())
+        );
+
+        if (pressureRowScale != 1.0)
+        {
+            approxPressureJ *= pressureRowScale;
+        }
+
+        // Insert the pressure equation
+        foamPetscSnesHelper::InsertFvMatrixIntoPETScMatrix<scalar>
+        (
+            approxPressureJ, jac, blockSize_ - 1, blockSize_ - 1, 1
+        );
+    }
+
+    // Insert D-in-p equation coeffs coming from tr(grad(D)) == div(D)
+    foamPetscSnesHelper::InsertFvmDivUIntoPETScMatrix
+    (
+        p,
+        D,
+        jac,
+        blockSize_ - 1,             // row offset
+        0,                          // column offset
+        solidModel::twoD() ? 2 : 3, // number of scalar components of D
+        false,                      // flipSign
+        pressureRowScale
+    );
+
+    // Insert p-in-D term
+    // Insert "-grad(p)" (equivalent to "-div(p*I)") into the D equation
+    foamPetscSnesHelper::InsertFvmGradIntoPETScMatrix
+    (
+        p,
+        jac,
+        0,                          // row offset
+        blockSize_ - 1,             // column offset
+        solidModel::twoD() ? 2 : 3, // number of scalar equations to insert
+        true,                       // flipSign
+        momentumRowScale
+    );
+
+    return 0;
+}
+
+
 label linGeomTotalDispSolid::formJacobian
 (
     Mat jac,
@@ -1567,75 +2048,49 @@ label linGeomTotalDispSolid::formJacobian
             2
         );
 
-        return insertCompactCoefficientJacobian(jac);
+        if (solvePressure())
+        {
+            // Mixed compact approximation: the existing low-order
+            // displacement-pressure blocks, with the compact row scales,
+            // plus the exact coefficient Hessians. The couplings between
+            // the reconstruction coefficients and (D, p) are left to the
+            // matrix-free operator
+            insertPressureJacobian
+            (
+                jac,
+                x,
+                1.0/compactFRef_,
+                compactERef_/compactFRef_
+            );
+
+            if (compactPressure_)
+            {
+                insertCompactCoefficientJacobian
+                (
+                    jac,
+                    compactPressureReconstruction(),
+                    compactPressureOffset(),
+                    1,
+                    1.0/compactFRef_,
+                    false
+                );
+            }
+        }
+
+        return insertCompactCoefficientJacobian
+        (
+            jac,
+            compactReconstruction(),
+            2,
+            2,
+            compactERef_/compactFRef_,
+            true
+        );
     }
 
     if (solvePressure())
     {
-        // Copy x into the p field
-        volScalarField& p = const_cast<volScalarField&>(this->p());
-        scalarField& pI = p;
-        foamPetscSnesHelper::ExtractFieldComponents<scalar>
-        (
-            x, pI, blockSize_ - 1
-        );
-
-        // Enforce the boundary conditions
-        p.correctBoundaryConditions();
-
-        {
-            // Dimensional consistency factor
-            const dimensionedScalar one
-            (
-                "one", dimensionSet(-2, 4, 4, 0, 0, 0, 0), 1.0
-            );
-
-            // Compute the positive face-interpolated reciprocal of the approximate
-            // momentum equation diagonal (solid analogue of rAUf), [Pa]
-            {
-                fvVectorMatrix approxMomJ
-                (
-                    fvm::laplacian(impKf_, D, "laplacian(DD,D)")
-                  - rho()*fvm::d2dt2(D)
-                );
-                approxMomJ.relax();
-                rAUf() = -1.0/(fvc::interpolate(approxMomJ.A())*one);
-            }
-
-            fvScalarMatrix approxPressureJ
-            (
-              - fvm::Sp(rKappa_, p)
-              + one*pressureStabilisation().scalarJacobian(p, &rAUf())
-            );
-
-            // Insert the pressure equation
-            foamPetscSnesHelper::InsertFvMatrixIntoPETScMatrix<scalar>
-            (
-                approxPressureJ, jac, blockSize_ - 1, blockSize_ - 1, 1
-            );
-        }
-
-        // Insert D-in-p equation coeffs coming from tr(grad(D)) == div(D)
-        foamPetscSnesHelper::InsertFvmDivUIntoPETScMatrix
-        (
-            p,
-            D,
-            jac,
-            blockSize_ - 1,            // row offset
-            0,                         // column offset
-            solidModel::twoD() ? 2 : 3 // number of scalar components of D
-        );
-
-        // Insert p-in-D term
-        // Insert "-grad(p)" (equivalent to "-div(p*I)") into the D equation
-        foamPetscSnesHelper::InsertFvmGradIntoPETScMatrix
-        (
-            p,
-            jac,
-            0,                         // row offset
-            blockSize_ - 1,            // column offset
-            solidModel::twoD() ? 2 : 3 // number of scalar equations to insert
-        );
+        insertPressureJacobian(jac, x, 1.0, 1.0);
     }
 
     if (highOrderJacobian())

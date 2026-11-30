@@ -94,8 +94,19 @@ class linGeomTotalDispSolid
         //- Use the monolithic compact variational displacement state
         const bool compactVariational_;
 
-        //- Five vector coefficient fields for the p=2 algebraic state
+        //- Vector coefficient fields of the algebraic displacement state:
+        //  five for p=2 and nine for p=3
         List<vectorField> compactCoefficients_;
+
+        //- The pressure also carries a compact variational reconstruction
+        //  state. Requires solvePressure and a compactVariational entry in
+        //  highOrderCoeffs.pressure; otherwise the mixed compact formulation
+        //  keeps the low-order (linearly interpolated) face pressure
+        const bool compactPressure_;
+
+        //- Scalar coefficient fields of the algebraic pressure state; empty
+        //  unless compactPressure_ is true
+        List<scalarField> compactPressureCoefficients_;
 
         //- Fixed reconstruction-to-mechanics stiffness scale
         const scalar compactERef_;
@@ -103,7 +114,7 @@ class linGeomTotalDispSolid
         //- Fixed characteristic displacement scale
         const scalar compactURef_;
 
-        //- Fixed force scale used for both residual blocks
+        //- Fixed force scale used for all compact residual blocks
         const scalar compactFRef_;
 
         //- Print mechanics and reconstruction block norms
@@ -124,12 +135,62 @@ class linGeomTotalDispSolid
         //- Return the selected compact variational reconstruction
         const compactVariationalReconstruction& compactReconstruction() const;
 
+        //- Return the compact variational reconstruction of the pressure
+        const compactVariationalReconstruction&
+        compactPressureReconstruction() const;
+
+        //- True if the dictionary selects a compact variational pressure
+        //  reconstruction for the mixed compact formulation
+        bool selectCompactPressure() const;
+
+        //- Number of unknowns per cell
+        label calcBlockSize() const;
+
+        //- Block offset of the first compact pressure coefficient
+        label compactPressureOffset() const;
+
+        //- Replace the volumetric part of the stress at the mechanics face
+        //  quadrature points by the pressure unknown:
+        //  sigmaQuad = dev(sigmaQuad) - pQuad*I
+        void applyQuadraturePressure
+        (
+            const volScalarField& p,
+            CompactListList<symmTensor>& sigmaQuad
+        ) const;
+
+        //- Overwrite the non-fixed boundary values of p with the trace of
+        //  the compact pressure polynomial; no-op without compactPressure_
+        void setCompactPressureBoundaryValues(volScalarField& p) const;
+
 #ifdef USE_PETSC
         //- Copy compact coefficient state from a PETSc solution vector
         void extractCompactCoefficients(const Vec x);
 
-        //- Insert exact scaled A_rec in the coefficient diagonal block
-        label insertCompactCoefficientJacobian(Mat jac) const;
+        //- Insert the exact scaled Hessian A_rec of the Wang functional of
+        //  one reconstruction in the diagonal block that starts at
+        //  firstOffset and holds nComponents scalars per coefficient.
+        //  Boundary terms are included only if prescribedBoundaryValues
+        label insertCompactCoefficientJacobian
+        (
+            Mat jac,
+            const compactVariationalReconstruction& reconstruction,
+            const label firstOffset,
+            const label nComponents,
+            const scalar rowScale,
+            const bool prescribedBoundaryValues
+        ) const;
+
+        //- Insert the approximate displacement-pressure blocks of the mixed
+        //  formulation: pressure diagonal block, div(D) in the pressure
+        //  rows and -grad(p) in the momentum rows. The row scales are 1
+        //  except for the compact variational state
+        label insertPressureJacobian
+        (
+            Mat jac,
+            const Vec x,
+            const scalar momentumRowScale,
+            const scalar pressureRowScale
+        );
 #endif
 
         //- Enforce traction boundary conditions on the provided traction field
