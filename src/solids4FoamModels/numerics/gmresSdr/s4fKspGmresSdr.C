@@ -273,9 +273,96 @@ struct S4FTrueAcceptCtx
 {
     void* defCtx = nullptr;
     Vec t = nullptr, v = nullptr, z = nullptr;
+    // S4F_KSP_TRUE_ACCEPT=unprec: PC-independent rule ||b - A x|| <= rtol ||b||
+    bool unprec = false;
+    PetscReal bnorm = 0, rnorm0 = 0, nativeTrue = -1, lastTn = -1;
+    PetscInt nativeIt = -1, lastN = -1;
+    // S4F_KSP_TRUE_EVERY=k (default 1): evaluate the true residual only when
+    // n % k == 0 (and always at the native stop and at max_it)
+    PetscInt every = 1;
 };
 
 PetscLogEvent evTrueChk_ = 0, evTrueRej_ = 0;
+
+// Unpreconditioned true-residual stopping, checked at every iteration (one
+// extra Amat product per iteration, logged as S4F_TrueChk). The default test
+// still runs for divergence detection and to record where the native
+// (left-preconditioned) test would have stopped.
+// v2 (phase-3 audit): NaN/Inf true residual -> KSP_DIVERGED_NANORINF (was:
+// ignored, iterating to max_it); a line S4F_TrueUnprecFail is printed when the
+// solve ends unconverged at max_it or on NaN (was: silent); ||b|| = 0 defers to
+// the native test (was: abstol only); the duplicate call at an LGMRES/GMRES
+// restart (same n, same iterate) reuses the previous true residual instead of a
+// second Amat product. Iterates and stopping decisions are otherwise unchanged.
+PetscErrorCode S4FTrueUnprecTest
+(
+    KSP ksp, PetscInt n, PetscReal rnorm, KSPConvergedReason* reason,
+    S4FTrueAcceptCtx* c
+)
+{
+    PetscFunctionBegin;
+    PetscCall(KSPConvergedDefault(ksp, n, rnorm, reason, c->defCtx));
+    if (n == 0)
+    {
+        PetscCall(VecNorm(ksp->vec_rhs, NORM_2, &c->bnorm));
+        c->rnorm0 = rnorm; c->nativeIt = -1; c->nativeTrue = -1;
+        c->lastN = -1; c->lastTn = -1;
+        if (*reason > 0 && c->bnorm > 0) *reason = KSP_CONVERGED_ITERATING;
+        PetscFunctionReturn(PETSC_SUCCESS);
+    }
+    if (*reason < 0 || c->bnorm <= 0) PetscFunctionReturn(PETSC_SUCCESS);
+    const bool nativeConv = (*reason > 0);
+    *reason = KSP_CONVERGED_ITERATING;
+    const bool atMax = (n >= ksp->max_it);
+    if
+    (
+        n != c->lastN && !atMax && n % c->every != 0
+     && !(nativeConv && c->nativeIt < 0)
+    )
+    {
+        PetscFunctionReturn(PETSC_SUCCESS);   // not a check iteration
+    }
+    PetscReal tn = c->lastTn;
+    if (n != c->lastN)
+    {
+        PetscCall(PetscLogEventBegin(evTrueChk_, ksp, 0, 0, 0));
+        if (!c->t)
+        {
+            PetscCall(VecDuplicate(ksp->vec_rhs, &c->t));
+            PetscCall(VecDuplicate(ksp->vec_rhs, &c->v));
+        }
+        Vec r;
+        PetscCall(KSPBuildResidual(ksp, c->t, c->v, &r));   // b - A x (no PC)
+        PetscCall(VecNorm(r, NORM_2, &tn));
+        PetscCall(PetscLogEventEnd(evTrueChk_, ksp, 0, 0, 0));
+        c->lastN = n; c->lastTn = tn;
+    }
+    if (nativeConv && c->nativeIt < 0)
+    {
+        c->nativeIt = n; c->nativeTrue = tn/c->bnorm;
+    }
+    if (PetscIsInfOrNanReal(tn))
+    {
+        *reason = KSP_DIVERGED_NANORINF;
+    }
+    else if (tn <= PetscMax(ksp->rtol*c->bnorm, ksp->abstol))
+    {
+        *reason = KSP_CONVERGED_RTOL;
+        PetscCall(PetscPrintf(PetscObjectComm((PetscObject)ksp),
+            "S4F_TrueUnprec its %d true %.6e native %.6e nativeStopIt %d nativeStopTrue %.6e\n",
+            int(n), double(tn/c->bnorm), double(rnorm/c->rnorm0),
+            int(c->nativeIt), double(c->nativeTrue)));
+    }
+    if (*reason < 0 || (atMax && *reason == KSP_CONVERGED_ITERATING))
+    {
+        PetscCall(PetscPrintf(PetscObjectComm((PetscObject)ksp),
+            "S4F_TrueUnprecFail its %d true %.6e native %.6e nativeStopIt %d nativeStopTrue %.6e reason %s\n",
+            int(n), double(tn/c->bnorm), double(rnorm/c->rnorm0),
+            int(c->nativeIt), double(c->nativeTrue),
+            *reason < 0 ? "DIVERGED_NANORINF" : "DIVERGED_ITS"));
+    }
+    PetscFunctionReturn(PETSC_SUCCESS);
+}
 
 PetscErrorCode S4FTrueAcceptDestroy(void* ctx)
 {
@@ -299,6 +386,11 @@ PetscErrorCode S4FTrueAcceptTest
 {
     PetscFunctionBegin;
     S4FTrueAcceptCtx* c = static_cast<S4FTrueAcceptCtx*>(ctx);
+    if (c->unprec)
+    {
+        PetscCall(S4FTrueUnprecTest(ksp, n, rnorm, reason, c));
+        PetscFunctionReturn(PETSC_SUCCESS);
+    }
     PetscCall(KSPConvergedDefault(ksp, n, rnorm, reason, c->defCtx));
     if
     (
@@ -358,6 +450,12 @@ extern "C" PetscErrorCode s4fKspTrueAcceptSetUp(KSP ksp)
     }
     S4FTrueAcceptCtx* c = new S4FTrueAcceptCtx();
     PetscCall(KSPConvergedDefaultCreate(&c->defCtx));
+    {
+        const char* mode = std::getenv("S4F_KSP_TRUE_ACCEPT");
+        c->unprec = mode && std::string(mode) == "unprec";
+        const char* every = std::getenv("S4F_KSP_TRUE_EVERY");
+        if (every && std::atoi(every) > 1) c->every = std::atoi(every);
+    }
     PetscCall(KSPSetConvergenceTest(ksp, S4FTrueAcceptTest, c, S4FTrueAcceptDestroy));
     PetscFunctionReturn(PETSC_SUCCESS);
 }
