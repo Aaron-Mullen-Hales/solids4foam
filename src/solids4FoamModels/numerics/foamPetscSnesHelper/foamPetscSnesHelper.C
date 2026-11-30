@@ -41,11 +41,13 @@ namespace
     //     -s4f_check_residual [n]
     // (default n = 1): for the first n residual evaluations, check that the
     // residual is a deterministic, history-independent and affine function
-    // of the PETSc state x. With v a fixed pseudo-random direction scaled
-    // to 1e-3 (|x| + 1)/|v|, it prints
-    //     repeat    = |F(x)_2nd call - F(x)| / |F(x)|
-    //     history   = |F(x) after evaluating F(x + v) - F(x)| / |F(x)|
-    //     nonlinear = |F(x+v) + F(x-v) - 2 F(x)| / |F(x+v) - F(x-v)|
+    // of the PETSc state x. With v a fixed pseudo-random direction of norm
+    // s (|x| + 1), s = -s4f_check_residual_scale (default 1e-3), it prints
+    //     repeat    = |F(x)_2nd call - F(x)| / |dF|
+    //     history   = |F(x) after evaluating F(x + v) - F(x)| / |dF|
+    //     nonlinear = |F(x+v) + F(x-v) - 2 F(x)| / |dF|
+    // with dF = (F(x+v) - F(x-v))/2, the response to the perturbation.
+    // -s4f_check_residual_every k checks every k-th evaluation (default 1).
     // All three are round-off for a linear problem whose residual depends
     // on x only. The last call is F(x), so the solid model state is left
     // consistent with x. Off by default; no effect on the solve.
@@ -66,6 +68,15 @@ namespace
         {
             return 0;
         }
+        static PetscInt s4fEvaluations = 0;
+        PetscInt every = 1;
+        PetscCall(PetscOptionsGetInt(NULL, NULL, "-s4f_check_residual_every", &every, NULL));
+        if ((s4fEvaluations++) % every != 0)
+        {
+            return 0;
+        }
+        PetscReal relScale = 1e-3;
+        PetscCall(PetscOptionsGetReal(NULL, NULL, "-s4f_check_residual_scale", &relScale, NULL));
         s4fCheckingResidual = true;
         ++s4fResidualChecksDone;
 
@@ -88,7 +99,7 @@ namespace
         PetscCall(VecNorm(x, NORM_2, &xNorm));
         PetscCall(VecNorm(v, NORM_2, &vNorm));
         PetscCall(VecNorm(f, NORM_2, &fNorm));
-        PetscCall(VecScale(v, 1e-3*(xNorm + 1.0)/vNorm));
+        PetscCall(VecScale(v, relScale*(xNorm + 1.0)/vNorm));
 
         // Repeat at the identical state
         user->solMod_.formResidual(f2, x);
@@ -119,13 +130,14 @@ namespace
         PetscCall(VecNorm(d2, NORM_2, &d2Norm));
         PetscCall(VecNorm(d1, NORM_2, &d1Norm));
 
+        const PetscReal dF = 0.5*d1Norm + Foam::VSMALL;
         Foam::Info
-            << "s4f_check_residual: |F| = " << fNorm
-            << ", repeat = " << repeatNorm/(fNorm + Foam::VSMALL)
-            << ", history = " << historyNorm/(fNorm + Foam::VSMALL)
-            << ", nonlinear = " << d2Norm/(d1Norm + Foam::VSMALL)
-            << " (|x| = " << xNorm << ", |v| = " << 1e-3*(xNorm + 1.0) << ")"
-            << Foam::endl;
+            << "s4f_check_residual: |F| = " << fNorm << ", |dF| = " << dF
+            << ", repeat = " << repeatNorm/dF
+            << ", history = " << historyNorm/dF
+            << ", nonlinear = " << d2Norm/dF
+            << " (|x| = " << xNorm << ", |v| = " << relScale*(xNorm + 1.0)
+            << ")" << Foam::endl;
 
         // Leave the solid model state consistent with x
         user->solMod_.formResidual(f2, x);
