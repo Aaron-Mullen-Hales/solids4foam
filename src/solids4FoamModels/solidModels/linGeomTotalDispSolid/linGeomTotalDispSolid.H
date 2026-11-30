@@ -177,6 +177,14 @@ class linGeomTotalDispSolid
             const point& x
         ) const;
 
+        //- Cell average of the divergence of the cell's own displacement
+        //  reconstruction polynomial, by face quadrature (least-squares
+        //  reconstructions that store cell averages)
+        tmp<scalarField> cellPolynomialMeanDivergence
+        (
+            const volVectorField& D
+        ) const;
+
         //- Overwrite the non-fixed boundary values of p with the trace of
         //  the pressure reconstruction; no-op for a low-order face pressure
         void setReconstructedPressureBoundaryValues(volScalarField& p) const;

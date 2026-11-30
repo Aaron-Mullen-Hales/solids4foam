@@ -29,6 +29,8 @@ License
 #include "hofvm.H"
 #include "fixedDisplacementFvPatchVectorField.H"
 #include "petscErrorHandling.H"
+#include "kExactLeastSquares.H"
+#include "emptyFvPatch.H"
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -307,6 +309,83 @@ void linGeomTotalDispSolid::setReconstructedPressureBoundaryValues
 }
 
 
+tmp<scalarField> linGeomTotalDispSolid::cellPolynomialMeanDivergence
+(
+    const volVectorField& D
+) const
+{
+    // (1/V) int_cell div(D_P) dV = (1/V) sum_f int_f D_P . n dGamma, with
+    // D_P the reconstruction polynomial of the cell itself on all of its
+    // faces. The mechanics face rule (order p - 1) integrates the cell
+    // polynomial exactly for p = 3
+    const fvMesh& mesh = this->mesh();
+    const leastSquaresScheme& reconstruction = displacementLeastSquares();
+    const CompactListList<point>& points =
+        reconstruction.quadrature().faceQuadPoints();
+    const CompactListList<scalar>& weights =
+        reconstruction.quadrature().faceQuadWeights();
+    const labelUList& owner = mesh.owner();
+    const labelUList& neighbour = mesh.neighbour();
+    const vectorField& faceAreas = mesh.faceAreas();
+
+    tmp<scalarField> tResult(new scalarField(mesh.nCells(), 0.0));
+    scalarField& result = tmpRef(tResult);
+
+    for (label faceI = 0; faceI < mesh.nInternalFaces(); ++faceI)
+    {
+        const vector n = faceAreas[faceI]/mag(faceAreas[faceI]);
+
+        forAll(points[faceI], qI)
+        {
+            const point& x = points[faceI][qI];
+            const scalar w = weights[faceI][qI];
+
+            result[owner[faceI]] +=
+                w*(n & reconstruction.valueAtPoint(D, owner[faceI], x));
+            result[neighbour[faceI]] -=
+                w*(n & reconstruction.valueAtPoint(D, neighbour[faceI], x));
+        }
+    }
+
+    forAll(mesh.boundary(), patchI)
+    {
+        const fvPatch& patch = mesh.boundary()[patchI];
+
+        if (isA<emptyFvPatch>(patch))
+        {
+            continue;
+        }
+
+        const labelUList& faceCells = patch.faceCells();
+
+        forAll(faceCells, patchFaceI)
+        {
+            const label faceI = patch.start() + patchFaceI;
+            const vector n = faceAreas[faceI]/mag(faceAreas[faceI]);
+
+            forAll(points[faceI], qI)
+            {
+                result[faceCells[patchFaceI]] +=
+                    weights[faceI][qI]
+                   *(
+                        n
+                      & reconstruction.valueAtPoint
+                        (
+                            D,
+                            faceCells[patchFaceI],
+                            points[faceI][qI]
+                        )
+                    );
+            }
+        }
+    }
+
+    result /= mesh.V();
+
+    return tResult;
+}
+
+
 #ifdef USE_PETSC
 void linGeomTotalDispSolid::extractCompactCoefficients(const Vec x)
 {
@@ -473,6 +552,18 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian
 
         if
         (
+            isA<solidTractionFvPatchVectorField>
+            (
+                D().boundaryField()[patchI]
+            )
+        )
+        {
+            // No prescribed value: no boundary term in the functional
+            continue;
+        }
+
+        if
+        (
             !isA<fixedDisplacementFvPatchVectorField>
             (
                 D().boundaryField()[patchI]
@@ -482,9 +573,9 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian
             FatalErrorInFunction
                 << compactVariationalReconstruction::typeName
                 << " coefficient Jacobian supports only fixedDisplacement-"
-                << "derived and empty patches. Patch " << patch.name()
-                << " has field type " << D().boundaryField()[patchI].type()
-                << abort(FatalError);
+                << "derived, solidTraction-derived and empty patches. Patch "
+                << patch.name() << " has field type "
+                << D().boundaryField()[patchI].type() << abort(FatalError);
         }
 
         const labelUList& faceCells = patch.faceCells();
@@ -1774,10 +1865,23 @@ label linGeomTotalDispSolid::formResidual
                 );
                 divD = tr(meanGradD);
             }
+            else if
+            (
+                isA<kExactLeastSquares>(displacementLeastSquares())
+             && displacementLeastSquares().polynomialOrder() >= 3
+            )
+            {
+                // k-exact unknowns are cell averages: use the cell average
+                // of the divergence of the cell polynomial. For degree >= 3
+                // it differs from the cell-centre value by O(h^2)
+                divD = cellPolynomialMeanDivergence(D);
+            }
             else
             {
-                // Least-squares reconstructions: divergence of the
-                // reconstructed displacement at the cell centre
+                // Divergence of the reconstructed displacement at the cell
+                // centre: exact collocation for point-value unknowns (moving
+                // least squares) and equal to the cell mean for a quadratic
+                // cell polynomial
                 divD = tr(gradD().primitiveField());
             }
 
