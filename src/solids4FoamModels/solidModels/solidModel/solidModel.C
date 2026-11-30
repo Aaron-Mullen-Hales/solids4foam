@@ -1224,6 +1224,27 @@ Foam::solidModel::solidModel
         }
     }
 
+    // Optional legacy behaviour: exclude all boundary-face values from the
+    // leastSquaresS4f gradient, as before commit 739fa4af ("Fix for least
+    // squares boundary face usage", #276). Only intended to reproduce results
+    // of solver revisions that predate that fix (e.g. fix-solid-pressure
+    // 1bd89e5d, used by the mixed paper). Default true: current behaviour
+    if
+    (
+        !solidModelDict().lookupOrDefault<Switch>
+        (
+            "leastSquaresGradientBoundaryFaceValues", true
+        )
+    )
+    {
+        Info<< "leastSquaresGradientBoundaryFaceValues false: boundary-face "
+            << "values are excluded from the leastSquaresS4f gradient "
+            << "(legacy, pre-#276 behaviour)" << endl;
+        useBoundaryFaceValuesD_ = false;
+        useBoundaryFaceValuesDD_ = false;
+        useBoundaryFaceValuesp_ = false;
+    }
+
     // Force old time fields to be stored
     D_.oldTime().oldTime();
     DD_.oldTime().oldTime();
