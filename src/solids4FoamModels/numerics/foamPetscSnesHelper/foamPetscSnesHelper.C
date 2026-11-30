@@ -32,6 +32,7 @@ License
 #include <cstdlib>
 #include <cstdio>
 #include "s4fKspGmresSdr.H"
+#include "s4fSchurJpp.H"
 #ifdef OPENFOAM_NOT_EXTEND
     #include "symmetryPlaneFvPatchFields.H"
 #endif
@@ -595,6 +596,10 @@ label foamPetscSnesHelper::initialiseSnes()
         AssertPETSc(SNESGetKSP(snes_.s, &ksp));
         AssertPETSc(KSPSetPostSolve(ksp, s4fKspDiagPostSolve, nullptr));
     }
+
+    // RESEARCH (land-schur phase 4): opt-in probed-J_pp user Schur matrix
+    // (S4F_SCHUR_JPP_GAMMAW); registers a KSP pre-solve hook, no-op when unset
+    AssertPETSc(s4fSchurJppSetUp(snes_.s));
 
     // RESEARCH (gmres-sdr): opt-in true-residual acceptance (S4F_KSP_TRUE_ACCEPT=1)
     if (std::getenv("S4F_KSP_TRUE_ACCEPT"))

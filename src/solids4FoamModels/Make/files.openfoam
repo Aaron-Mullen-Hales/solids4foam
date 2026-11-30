@@ -203,6 +203,7 @@ numerics/foamPetscSnesHelper/petscUtils.C
 numerics/foamPetscSnesHelper/petscErrorHandling.C
 numerics/gmresSdr/gmresSdrCore.C
 numerics/gmresSdr/s4fKspGmresSdr.C
+numerics/schurJpp/s4fSchurJpp.C
 numerics/fvc/fvcCellLimitedGrad.C
 numerics/globalPointIndices/globalPointIndices.C
 numerics/globalPolyPatch/globalPolyPatch.C
