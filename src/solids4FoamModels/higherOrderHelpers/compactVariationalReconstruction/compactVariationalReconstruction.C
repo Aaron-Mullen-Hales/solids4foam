@@ -9,6 +9,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "compactVariationalReconstruction.H"
+#include "solidTractionFvPatchVectorField.H"
 #include "addToRunTimeSelectionTable.H"
 #include "emptyFvPatchFields.H"
 #include "fixedDisplacementFvPatchVectorField.H"
@@ -926,11 +927,24 @@ void compactVariationalReconstruction::reconstructionResidual
                 fixedPatch.evaluateQuadrature(patchPoints);
             boundaryValues.set(patchI, tValues.ptr());
         }
+        else if
+        (
+            isA<solidTractionFvPatchVectorField>
+            (
+                displacement.boundaryField()[patchI]
+            )
+        )
+        {
+            // Traction boundary: no displacement value is prescribed, so the
+            // patch contributes no term to the functional. The entry is
+            // left unset and the boundary cells are closed by their
+            // internal faces
+        }
         else
         {
             FatalErrorInFunction
-                << typeName << " supports only fixedDisplacement-derived and "
-                << "empty displacement patches in this proof of concept. "
+                << typeName << " supports only fixedDisplacement-derived, "
+                << "solidTraction-derived and empty displacement patches. "
                 << "Patch " << patch.name() << " has field type "
                 << displacement.boundaryField()[patchI].type()
                 << abort(FatalError);
