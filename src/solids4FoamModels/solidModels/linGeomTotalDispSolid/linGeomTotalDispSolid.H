@@ -44,6 +44,7 @@ SourceFiles
 #include "foamPetscSnesHelper.H"
 #include "hofvc.H"
 #include "compactVariationalReconstruction.H"
+#include "compactMixedPreconditioner.H"
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -168,6 +169,13 @@ class linGeomTotalDispSolid
         //  Gauss (the face-interpolation stencil that the residual's
         //  div(p I) actually uses; the paper branch's choice)
         const word pressureGradientJacobian_;
+
+#ifdef USE_PETSC
+        //- Optional block preconditioner of the compact state, selected by
+        //  compactPreconditioner { variant diag|lower|upper|full; } and used
+        //  with -pc_type physics (see compactMixedPreconditioner)
+        autoPtr<compactMixedPreconditioner> compactPreconditionerPtr_;
+#endif
 
         //- Number of unknowns per cell, used by PETSc SNES solver
         const label blockSize_;
@@ -375,6 +383,13 @@ public:
                 Vec y,         // Output: y = M^{-1} x
                 const Vec x    // Input: vector to be preconditioned
             );
+
+            //- Physics preconditioner with PC access: the compact block
+            //  preconditioner when selected, else precondition(y, x)
+            virtual label preconditionWithPC(PC pc, Vec y, const Vec x);
+
+            //- Set up the compact block preconditioner, when selected
+            virtual label setUpPreconditioner(PC pc);
 #endif // USE_PETSC
 
             //- Traction boundary surface normal gradient

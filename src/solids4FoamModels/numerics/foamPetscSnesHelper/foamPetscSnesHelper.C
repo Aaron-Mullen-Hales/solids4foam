@@ -294,7 +294,7 @@ PetscErrorCode formResidualFoamPetscSnesHelper
     CHKERRQ(VecRestoreArrayRead(x, &xx));
     CHKERRQ(VecRestoreArray(f, &ff));
 
-    // Optional research diagnostic (-s4f_check_residual)
+    // Optional research diagnostics (-s4f_check_residual, -s4f_dump_jacobian)
     PetscCall(s4fCheckResidual(user, x, f));
     PetscCall(s4fDumpJacobian(user, x));
 
@@ -404,7 +404,7 @@ static PetscErrorCode PCApplyPhysics(PC pc, Vec x, Vec y)
     }
 
     // Call the solid model precondition function
-    AssertPETSc(user->solMod_.precondition(y, x));
+    AssertPETSc(user->solMod_.preconditionWithPC(pc, y, x));
 
     PetscFunctionReturn(0);
 }
@@ -413,6 +413,21 @@ static PetscErrorCode PCApplyPhysics(PC pc, Vec x, Vec y)
 static PetscErrorCode PCSetUpPhysics(PC pc)
 {
     PetscFunctionBeginUser;
+
+    // Let the solid model set up its preconditioner, if it has one
+    {
+        DM dm = nullptr;
+        AssertPETSc(PCGetDM(pc, &dm));
+        appCtxfoamPetscSnesHelper* user = nullptr;
+        if (dm)
+        {
+            AssertPETSc(DMGetApplicationContext(dm, (void**)&user));
+        }
+        if (user)
+        {
+            AssertPETSc(user->solMod_.setUpPreconditioner(pc));
+        }
+    }
 
     // // Retreive the solid model context from the DM
     // DM dm = nullptr;

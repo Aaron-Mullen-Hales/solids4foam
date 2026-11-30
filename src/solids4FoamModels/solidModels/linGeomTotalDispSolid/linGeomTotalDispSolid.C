@@ -1067,6 +1067,11 @@ bool linGeomTotalDispSolid::evolveSnes()
     // Solve the nonlinear system and check the convergence
     foamPetscSnesHelper::solve();
 
+    if (compactPreconditionerPtr_.valid())
+    {
+        compactPreconditionerPtr_->report();
+    }
+
     // Retrieve the solution
     // Map the PETSc solution to the D field
     vectorField& DI = D();
@@ -1393,6 +1398,9 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             "pressureGradientJacobian", "leastSquares"
         )
     ),
+#ifdef USE_PETSC
+    compactPreconditionerPtr_(),
+#endif
     blockSize_(calcBlockSize()),
     ds_
     (
@@ -1529,6 +1537,44 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             }
         }
     }
+
+#ifdef USE_PETSC
+    if
+    (
+        compactVariational_
+     && solidModelDict().found("compactPreconditioner")
+    )
+    {
+        // Layout [D | a | (b) | (p)]: D fields 0, 1 and the pressure (last
+        // field) are physical; everything in between is a coefficient
+        labelList physical({0, 1});
+        if (solvePressure())
+        {
+            physical.append(blockSize_ - 1);
+        }
+        labelList coefficients;
+        const label last = solvePressure() ? blockSize_ - 1 : blockSize_;
+        for (label fieldI = 2; fieldI < last; ++fieldI)
+        {
+            coefficients.append(fieldI);
+        }
+
+        compactPreconditionerPtr_.reset
+        (
+            new compactMixedPreconditioner
+            (
+                blockSize_,
+                physical,
+                coefficients,
+                solidModelDict().subDict("compactPreconditioner")
+                   .lookupOrDefault<word>("variant", "full")
+            )
+        );
+
+        Info<< "compactPreconditioner selected (use -pc_type physics)"
+            << endl;
+    }
+#endif
 
     // Force all required old-time fields to be created
     fvm::d2dt2(D());
@@ -2594,6 +2640,28 @@ label linGeomTotalDispSolid::formJacobian
     }
 
     return 0;
+}
+
+
+label linGeomTotalDispSolid::setUpPreconditioner(PC pc)
+{
+    if (compactPreconditionerPtr_.valid())
+    {
+        return compactPreconditionerPtr_->setUp(pc);
+    }
+
+    return 0;
+}
+
+
+label linGeomTotalDispSolid::preconditionWithPC(PC pc, Vec y, const Vec x)
+{
+    if (compactPreconditionerPtr_.valid())
+    {
+        return compactPreconditionerPtr_->apply(pc, x, y);
+    }
+
+    return precondition(y, x);
 }
 
 

@@ -402,6 +402,25 @@ public:
                 return 0;
             }
 
+            //- Physics preconditioner with access to the PETSc PC (and hence
+            //  to its operators). Default: precondition(y, x)
+            virtual label preconditionWithPC
+            (
+                PC pc,
+                Vec y,         // Output: y = M^{-1} x
+                const Vec x    // Input: vector to be preconditioned
+            )
+            {
+                return precondition(y, x);
+            }
+
+            //- Set-up of the physics preconditioner (called from PCSetUp).
+            //  Default: nothing to set up
+            virtual label setUpPreconditioner(PC pc)
+            {
+                return 0;
+            }
+
             //- Inserts the OpenFOAM fvMatrix 'fvM' into the PETSc matrix 'jac'.
             //  Converts the finite volume matrix into block coefficients using
             //  the specified row and column offsets (rowOffset, colOffset)
