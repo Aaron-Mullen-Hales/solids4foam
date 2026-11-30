@@ -155,6 +155,99 @@ namespace
 }
 
 
+namespace
+{
+    // Research diagnostic, enabled by the PETSc option
+    //     -s4f_dump_jacobian <file>
+    // At the first residual evaluation, write the Jacobian column by column,
+    // J e_j = (F(x + h e_j) - F(x - h e_j))/(2 h), h = -s4f_dump_jacobian_h
+    // (default 1), as text "row col value" for |value| > 0. Exact for an
+    // affine residual; serial only; intended for tiny meshes.
+    bool s4fDumpingJacobian = false;
+    bool s4fJacobianDumped = false;
+
+    PetscErrorCode s4fDumpJacobian
+    (
+        appCtxfoamPetscSnesHelper* user,
+        Vec x
+    )
+    {
+        char fileName[PETSC_MAX_PATH_LEN];
+        PetscBool flg = PETSC_FALSE;
+        PetscCall
+        (
+            PetscOptionsGetString
+            (
+                NULL, NULL, "-s4f_dump_jacobian", fileName, sizeof(fileName),
+                &flg
+            )
+        );
+        if (!flg || s4fDumpingJacobian || s4fJacobianDumped)
+        {
+            return 0;
+        }
+        s4fDumpingJacobian = true;
+        PetscReal h = 1.0;
+        PetscCall(PetscOptionsGetReal(NULL, NULL, "-s4f_dump_jacobian_h", &h, NULL));
+
+        Vec xp, fp, fm;
+        PetscCall(VecDuplicate(x, &xp));
+        PetscCall(VecDuplicate(x, &fp));
+        PetscCall(VecDuplicate(x, &fm));
+        PetscInt n;
+        PetscCall(VecGetSize(x, &n));
+
+        FILE* out = fopen(fileName, "w");
+        if (!out)
+        {
+            SETERRQ
+            (
+                PETSC_COMM_SELF, PETSC_ERR_FILE_OPEN,
+                "-s4f_dump_jacobian: cannot open %s", fileName
+            );
+        }
+        fprintf(out, "%d\n", int(n));
+        for (PetscInt j = 0; j < n; ++j)
+        {
+            PetscCall(VecCopy(x, xp));
+            PetscCall(VecSetValue(xp, j, h, ADD_VALUES));
+            PetscCall(VecAssemblyBegin(xp));
+            PetscCall(VecAssemblyEnd(xp));
+            user->solMod_.formResidual(fp, xp);
+            PetscCall(VecSetValue(xp, j, -2.0*h, ADD_VALUES));
+            PetscCall(VecAssemblyBegin(xp));
+            PetscCall(VecAssemblyEnd(xp));
+            user->solMod_.formResidual(fm, xp);
+            PetscCall(VecAXPY(fp, -1.0, fm));
+            PetscCall(VecScale(fp, 0.5/h));
+            const PetscScalar* col;
+            PetscCall(VecGetArrayRead(fp, &col));
+            for (PetscInt i = 0; i < n; ++i)
+            {
+                if (col[i] != 0.0)
+                {
+                    fprintf(out, "%d %d %.17g\n", int(i), int(j), col[i]);
+                }
+            }
+            PetscCall(VecRestoreArrayRead(fp, &col));
+        }
+        fclose(out);
+
+        // Leave the solid model state consistent with x
+        user->solMod_.formResidual(fp, x);
+
+        PetscCall(VecDestroy(&xp));
+        PetscCall(VecDestroy(&fp));
+        PetscCall(VecDestroy(&fm));
+        Foam::Info<< "s4f_dump_jacobian: wrote " << n << " columns to "
+            << fileName << Foam::endl;
+        s4fJacobianDumped = true;
+        s4fDumpingJacobian = false;
+        return 0;
+    }
+}
+
+
 PetscErrorCode formResidualFoamPetscSnesHelper
 (
     SNES snes,    // snes object
@@ -203,6 +296,7 @@ PetscErrorCode formResidualFoamPetscSnesHelper
 
     // Optional research diagnostic (-s4f_check_residual)
     PetscCall(s4fCheckResidual(user, x, f));
+    PetscCall(s4fDumpJacobian(user, x));
 
     PetscFunctionReturn(0);
 }
