@@ -1747,8 +1747,10 @@ label foamPetscSnesHelper::InsertFvmDivUIntoPETScMatrix
         scalarField& upper = divUCoeffs.upper();
         scalarField& lower = divUCoeffs.lower();
 
-        lower = w*Sf.component(cmptI);
-        upper = lower - Sf.component(cmptI);
+        // Interior coefficients carry the sign/scale as well (previously only
+        // the boundary contribution did; identical for the default scale 1)
+        lower = sign*w*Sf.component(cmptI);
+        upper = lower - sign*Sf.component(cmptI);
 
         divUCoeffs.negSumDiag();
 
@@ -1795,6 +1797,124 @@ label foamPetscSnesHelper::InsertFvmDivUIntoPETScMatrix
         foamPetscSnesHelper::InsertFvMatrixIntoPETScMatrix<scalar>
         (
             divUCoeffs, jac, rowOffset, colOffset + cmptI, 1
+        );
+    }
+
+    return 0;
+}
+
+
+// Ported from fix-solid-pressure (1bd89e5d)
+label foamPetscSnesHelper::InsertFvmGradPGaussIntoPETScMatrix
+(
+    const volScalarField& p,
+    Mat jac,
+    const label rowOffset,
+    const label colOffset,
+    const label nScalarEqns,
+    const scalar scale
+) const
+{
+    // Gauss-style discrete gradient of p, inserted as the J_Dp block.
+    // Interior face contribution to V*grad(p)|_own_i :
+    //   = Sf_i * (w * p[own] + (1-w) * p[nei])
+    // The scalar matrix is built identically to InsertFvmDivUIntoPETScMatrix
+    // (same upper/lower/negSumDiag coefficients per face). The difference
+    // is the destination block position: this helper inserts at
+    //   (rowOffset + cmptI, colOffset)
+    // i.e. cmptI varies the displacement-equation ROW (D_x, D_y, D_z),
+    // while InsertFvmDivU varies the displacement-field COLUMN. Together
+    // they produce the structurally consistent J_pD/J_Dp pair for the
+    // Gauss discretisation of (-V*div D) in the pressure equation and
+    // (-V*grad p) in the momentum equation.
+    const fvMesh& mesh = p.mesh();
+    const scalar sign = scale;
+
+    for (label cmptI = 0; cmptI < 3; ++cmptI)
+    {
+        if (nScalarEqns == 2 && cmptI == 2)
+        {
+            break;
+        }
+
+        fvScalarMatrix gradPCoeffs(p, dimArea*dimPressure);
+
+        const vectorField& Sf = mesh.Sf();
+        const surfaceScalarField& weights = mesh.weights();
+        const scalarField& w = weights;
+
+        scalarField& upper = gradPCoeffs.upper();
+        scalarField& lower = gradPCoeffs.lower();
+
+        // Interior coefficients (mirror InsertFvmDivU)
+        lower = sign*w*Sf.component(cmptI);
+        upper = lower - sign*Sf.component(cmptI);
+
+        gradPCoeffs.negSumDiag();
+
+        // Boundary contributions: use p's BC (not U's)
+        scalarField& diag = gradPCoeffs.diag();
+        forAll(mesh.boundary(), patchI)
+        {
+            const fvPatchScalarField& pP = p.boundaryField()[patchI];
+            const fvPatch& patch = pP.patch();
+            const vectorField& Sfp = patch.Sf();
+            const fvsPatchScalarField& pw = weights.boundaryField()[patchI];
+            const labelUList& fc = patch.faceCells();
+
+            if (patch.coupled())
+            {
+                if (patch.type() == "processor")
+                {
+                    scalarField& patchIntCoeffs =
+                        gradPCoeffs.internalCoeffs()[patchI];
+                    scalarField& patchBndCoeffs =
+                        gradPCoeffs.boundaryCoeffs()[patchI];
+
+                    forAll(pP, faceI)
+                    {
+                        patchIntCoeffs[faceI] =
+                            -sign*pw[faceI]*Sfp[faceI][cmptI];
+                        patchBndCoeffs[faceI] =
+                            sign*(1.0 - pw[faceI])*Sfp[faceI][cmptI];
+                    }
+                }
+                else
+                {
+                    FatalErrorInFunction
+                        << "Coupled boundary type " << patch.type()
+                        << " not yet supported in "
+                        << "InsertFvmGradPGaussIntoPETScMatrix"
+                        << abort(FatalError);
+                }
+            }
+            else
+            {
+                // Non-coupled boundary: use p's BC valueInternalCoeffs.
+                // For zeroGradient p, valueInternalCoeffs = 1 → adds
+                //   -sign*Sf[cmpt] to diag per boundary face.
+                // For fixedValue p, valueInternalCoeffs = 0 → no
+                //   additional correction (and the diag stays as set
+                //   by negSumDiag, which is the correct V*grad value
+                //   for that BC because the face value of p doesn't
+                //   depend on the interior).
+                const scalarField internalCoeffs
+                (
+                    pP.valueInternalCoeffs(pw)
+                );
+
+                forAll(pP, faceI)
+                {
+                    diag[fc[faceI]] -=
+                        sign*internalCoeffs[faceI]*Sfp[faceI][cmptI];
+                }
+            }
+        }
+
+        // Insert at (rowOffset + cmptI, colOffset)
+        foamPetscSnesHelper::InsertFvMatrixIntoPETScMatrix<scalar>
+        (
+            gradPCoeffs, jac, rowOffset + cmptI, colOffset, 1
         );
     }
 

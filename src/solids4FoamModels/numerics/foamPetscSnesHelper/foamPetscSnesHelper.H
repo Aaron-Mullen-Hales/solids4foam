@@ -469,6 +469,24 @@ public:
                 const scalar scale = 1.0
             ) const;
 
+            //- Insert the Gauss-style grad(p) into the vector D equation
+            //  of a PETSc matrix. The inserted matrix is
+            //  `scale * V * grad(p)`. Callers needing `-V*grad(p)`
+            //  should pass `scale = -1.0`. This is the structural
+            //  transpose of `InsertFvmDivUIntoPETScMatrix` (same per-face
+            //  coefficient pattern, inserted at block position
+            //  (rowOffset + cmptI, colOffset) instead of
+            //  (rowOffset, colOffset + cmptI)).
+            label InsertFvmGradPGaussIntoPETScMatrix
+            (
+                const volScalarField& p,
+                Mat jac,
+                const label rowOffset,
+                const label colOffset,
+                const label nScalarEqns,
+                const scalar scale = 1.0
+            ) const;
+
             //- Extract a subset of components a raw scalar array 'x' into the
             //  OpenFOAM field 'vf'. The array 'x' is organized in blocks of
             //  'xBlockSize' scalars per block, and extraction begins at the
