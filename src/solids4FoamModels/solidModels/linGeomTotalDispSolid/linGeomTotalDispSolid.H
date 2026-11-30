@@ -104,6 +104,12 @@ class linGeomTotalDispSolid
         //  keeps the low-order (linearly interpolated) face pressure
         const bool compactPressure_;
 
+        //- Mixed formulation with a least-squares type (k-exact, moving
+        //  least squares) displacement reconstruction and a
+        //  highOrderCoeffs.pressure entry: the face pressure is evaluated
+        //  from the pressure reconstruction
+        const bool lsPressure_;
+
         //- Scalar coefficient fields of the algebraic pressure state; empty
         //  unless compactPressure_ is true
         List<scalarField> compactPressureCoefficients_;
@@ -117,7 +123,7 @@ class linGeomTotalDispSolid
         //- Fixed force scale used for all compact residual blocks
         const scalar compactFRef_;
 
-        //- Mixed compact formulation only: drop the pressure-stabilisation
+        //- High-order mixed formulations only: drop the pressure-stabilisation
         //  flux on boundary faces where p is not prescribed. Default false,
         //  which keeps the existing low-order boundary treatment
         const Switch zeroPressureStabBoundaryFlux_;
@@ -163,9 +169,17 @@ class linGeomTotalDispSolid
             CompactListList<symmTensor>& sigmaQuad
         ) const;
 
+        //- Value at a point of the pressure reconstruction of one cell
+        scalar reconstructedPressure
+        (
+            const volScalarField& p,
+            const label cellI,
+            const point& x
+        ) const;
+
         //- Overwrite the non-fixed boundary values of p with the trace of
-        //  the compact pressure polynomial; no-op without compactPressure_
-        void setCompactPressureBoundaryValues(volScalarField& p) const;
+        //  the pressure reconstruction; no-op for a low-order face pressure
+        void setReconstructedPressureBoundaryValues(volScalarField& p) const;
 
 #ifdef USE_PETSC
         //- Copy compact coefficient state from a PETSc solution vector

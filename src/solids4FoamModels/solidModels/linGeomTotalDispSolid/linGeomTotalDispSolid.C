@@ -147,6 +147,29 @@ label linGeomTotalDispSolid::compactPressureOffset() const
 }
 
 
+scalar linGeomTotalDispSolid::reconstructedPressure
+(
+    const volScalarField& p,
+    const label cellI,
+    const point& x
+) const
+{
+    if (compactPressure_)
+    {
+        return compactPressureReconstruction().polynomialValue
+        (
+            p.primitiveField(),
+            compactPressureCoefficients_,
+            cellI,
+            x
+        );
+    }
+
+    // Least-squares type reconstruction (k-exact, moving least squares)
+    return pressureLeastSquares().valueAtPoint(p, cellI, x);
+}
+
+
 void linGeomTotalDispSolid::applyQuadraturePressure
 (
     const volScalarField& p,
@@ -155,38 +178,28 @@ void linGeomTotalDispSolid::applyQuadraturePressure
 {
     const fvMesh& mesh = this->mesh();
     const CompactListList<point>& points =
-        compactReconstruction().quadrature().faceQuadPoints();
+        displacementLeastSquares().quadrature().faceQuadPoints();
     const labelUList& owner = mesh.owner();
     const labelUList& neighbour = mesh.neighbour();
 
-    if (compactPressure_)
+    if (compactPressure_ || lsPressure_)
     {
-        // Pressure polynomial evaluated at the mechanics quadrature points:
-        // arithmetic mean of the two traces on internal faces, one-sided
-        // trace on boundary faces
-        const compactVariationalReconstruction& reconstruction =
-            compactPressureReconstruction();
-        const scalarField& pI = p.primitiveField();
-
+        // Reconstructed pressure evaluated at the mechanics quadrature
+        // points: arithmetic mean of the two traces on internal faces,
+        // one-sided trace on boundary faces
         for (label faceI = 0; faceI < mesh.nInternalFaces(); ++faceI)
         {
             forAll(points[faceI], qI)
             {
                 const scalar pQ = 0.5
                    *(
-                        reconstruction.polynomialValue
+                        reconstructedPressure
                         (
-                            pI,
-                            compactPressureCoefficients_,
-                            owner[faceI],
-                            points[faceI][qI]
+                            p, owner[faceI], points[faceI][qI]
                         )
-                      + reconstruction.polynomialValue
+                      + reconstructedPressure
                         (
-                            pI,
-                            compactPressureCoefficients_,
-                            neighbour[faceI],
-                            points[faceI][qI]
+                            p, neighbour[faceI], points[faceI][qI]
                         )
                     );
 
@@ -205,12 +218,9 @@ void linGeomTotalDispSolid::applyQuadraturePressure
 
                 forAll(points[faceI], qI)
                 {
-                    const scalar pQ = reconstruction.polynomialValue
+                    const scalar pQ = reconstructedPressure
                     (
-                        pI,
-                        compactPressureCoefficients_,
-                        faceCells[patchFaceI],
-                        points[faceI][qI]
+                        p, faceCells[patchFaceI], points[faceI][qI]
                     );
 
                     sigmaQuad[faceI][qI] = dev(sigmaQuad[faceI][qI]) - pQ*I;
@@ -254,25 +264,21 @@ void linGeomTotalDispSolid::applyQuadraturePressure
 }
 
 
-void linGeomTotalDispSolid::setCompactPressureBoundaryValues
+void linGeomTotalDispSolid::setReconstructedPressureBoundaryValues
 (
     volScalarField& p
 ) const
 {
-    if (!compactPressure_)
+    if (!compactPressure_ && !lsPressure_)
     {
         return;
     }
 
     // Boundary-face values of the pressure are not prescribed. Replace the
     // values supplied by the boundary condition (typically zeroGradient) by
-    // the one-sided trace of the cell polynomial at the face centre, so that
-    // the pressure gradient and the pressure stabilisation see a boundary
-    // value of the same accuracy as the reconstruction
-    const compactVariationalReconstruction& reconstruction =
-        compactPressureReconstruction();
-    const scalarField& pI = p.primitiveField();
-
+    // the one-sided trace of the cell reconstruction at the face centre, so
+    // that the pressure gradient and the pressure stabilisation see a
+    // boundary value of the same accuracy as the reconstruction
     forAll(p.boundaryField(), patchI)
     {
         const fvPatch& patch = mesh().boundary()[patchI];
@@ -288,10 +294,9 @@ void linGeomTotalDispSolid::setCompactPressureBoundaryValues
 
         forAll(values, patchFaceI)
         {
-            values[patchFaceI] = reconstruction.polynomialValue
+            values[patchFaceI] = reconstructedPressure
             (
-                pI,
-                compactPressureCoefficients_,
+                p,
                 faceCells[patchFaceI],
                 faceCentres[patchFaceI]
             );
@@ -878,7 +883,7 @@ bool linGeomTotalDispSolid::evolveSnes()
         );
 
         p().correctBoundaryConditions();
-        setCompactPressureBoundaryValues(p());
+        setReconstructedPressureBoundaryValues(p());
     }
 
     // Update gradient of displacement
@@ -905,6 +910,12 @@ bool linGeomTotalDispSolid::evolveSnes()
         // Calculate the cell centre stress using run-time selectable
         // mechanical law
         mechanical().correct(sigma());
+
+        if (solvePressure())
+        {
+            // The volumetric stress is carried by the pressure unknown
+            sigma() = dev(sigma()) - p()*I;
+        }
     }
     else
     {
@@ -1093,6 +1104,13 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         compactVariational_ ? compactReconstruction().nCoefficients() : 0
     ),
     compactPressure_(selectCompactPressure()),
+    lsPressure_
+    (
+        highOrderResidual()
+     && !compactVariational_
+     && solvePressure()
+     && solidModelDict().subDict("highOrderCoeffs").found("pressure")
+    ),
     compactPressureCoefficients_
     (
         compactPressure_
@@ -1593,17 +1611,6 @@ label linGeomTotalDispSolid::formResidual
     // Enforce the boundary conditions
     D.correctBoundaryConditions();
 
-    if (solvePressure() && highOrderResidual() && !compactVariational_)
-    {
-        FatalErrorInFunction
-                << "solvePressure must be disbled when using high order "
-                << "residual calculation, unless the displacement "
-                << "reconstruction is "
-                << compactVariationalReconstruction::typeName
-                << ". Mixed approach not yet supported!"
-                << abort(FatalError);
-    }
-
     // Unit normal vectors at the faces
     const surfaceVectorField n(mesh.Sf()/mesh.magSf());
 
@@ -1670,6 +1677,21 @@ label linGeomTotalDispSolid::formResidual
         // Calculate sigma at quadrature points
         mechanical().correct(gradDQuad(), sigmaQuad());
 
+        if (solvePressure())
+        {
+            // Mixed formulation: the pressure unknown replaces the
+            // volumetric stress at every mechanics quadrature point
+            volScalarField& p = const_cast<volScalarField&>(this->p());
+            scalarField& pI = p;
+            foamPetscSnesHelper::ExtractFieldComponents<scalar>
+            (
+                x, pI, blockSize_ - 1
+            );
+            p.correctBoundaryConditions();
+
+            applyQuadraturePressure(p, sigmaQuad());
+        }
+
         // Integration over face quadrature points to get face traction
         traction = hofvc::surfaceIntegrate(sigmaQuad(), mesh);
     }
@@ -1701,7 +1723,7 @@ label linGeomTotalDispSolid::formResidual
 
         // Enforce the boundary conditions
         p.correctBoundaryConditions();
-        setCompactPressureBoundaryValues(p);
+        setReconstructedPressureBoundaryValues(p);
 
         // Replace the pressure component of stress
         sigma() = dev(sigma()) - p*I;
@@ -1734,17 +1756,30 @@ label linGeomTotalDispSolid::formResidual
         // Calculate pressure equation residual
         scalarField pressureResidual(mesh.nCells(), 0.0);
 
-        if (compactVariational_)
+        if (highOrderResidual())
         {
-            // The pressure and displacement unknowns are cell averages, so
-            // the volumetric strain is the exact cell average of the
-            // divergence of the cell polynomial
-            tensorField meanGradD(mesh.nCells(), tensor::zero);
-            compactReconstruction().cellAverageGradients
-            (
-                compactCoefficients_,
-                meanGradD
-            );
+            // Volumetric strain of each cell
+            scalarField divD(mesh.nCells(), 0.0);
+
+            if (compactVariational_)
+            {
+                // The pressure and displacement unknowns are cell averages,
+                // so the volumetric strain is the exact cell average of the
+                // divergence of the cell polynomial
+                tensorField meanGradD(mesh.nCells(), tensor::zero);
+                compactReconstruction().cellAverageGradients
+                (
+                    compactCoefficients_,
+                    meanGradD
+                );
+                divD = tr(meanGradD);
+            }
+            else
+            {
+                // Least-squares reconstructions: divergence of the
+                // reconstructed displacement at the cell centre
+                divD = tr(gradD().primitiveField());
+            }
 
             tmp<volScalarField> tStabilisation;
 
@@ -1787,7 +1822,7 @@ label linGeomTotalDispSolid::formResidual
               + tStabilisation()*one
             );
 
-            pressureResidual = volumetric.primitiveField() - tr(meanGradD);
+            pressureResidual = volumetric.primitiveField() - divD;
         }
         else
         {
