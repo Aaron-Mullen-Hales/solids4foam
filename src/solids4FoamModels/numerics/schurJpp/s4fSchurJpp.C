@@ -76,86 +76,105 @@ static PetscErrorCode s4fSchurJppPreSolve(KSP ksp, Vec, Vec, void* sctx)
         Mat Sp;
         PetscCall(MatDuplicate(P3, MAT_DO_NOT_COPY_VALUES, &Sp));
         PetscCall(MatSetOption(Sp, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE));
-        const PetscInt *ia, *ja;
-        PetscInt nrow;
-        PetscBool done;
-        PetscCall(MatGetRowIJ(P3, 0, PETSC_FALSE, PETSC_FALSE, &nrow, &ia, &ja, &done));
-        PetscCheck(done, PETSC_COMM_SELF, PETSC_ERR_SUP, "MatGetRowIJ failed");
-
-        Vec v, y;
-        PetscCall(MatCreateVecs(J, &v, &y));
-        // One-sided differences with explicit residual evaluations, as in the krylov exporter's (exact) dense J dump:
-        // F0 = F(U) once, then one F(U + h v_c) per colour. (Probing through MatMult on the central-difference MFFD
-        // returned (F(U+hv) - F(U))/(2h), i.e. 0.5 C_J plus corrupted entries; see reports/phase4/SCHUR.md 3.2.)
-        SNES snes = (SNES)sctx;
-        Vec U, Uw, F0;
-        PetscCall(SNESGetSolution(snes, &U));
-        PetscCall(VecDuplicate(U, &Uw));
-        PetscCall(VecDuplicate(U, &F0));
-        PetscCall(SNESComputeFunction(snes, U, F0));
-        PetscReal unorm;
-        PetscCall(VecNorm(U, NORM_INFINITY, &unorm));
-        PetscReal hfac = 1e-6;
-        if (const char* hf = std::getenv("S4F_SCHUR_JPP_H")) hfac = std::atof(hf);
-        const PetscReal h = hfac*PetscMax(1.0, unorm);
-        for (PetscInt c = 0; c < nColors; ++c)
+        const char* loadFile = std::getenv("S4F_SCHUR_JPP_LOAD");   // fallback: C_J from a PETSc binary file
+        if (loadFile)
         {
-            PetscInt nc;
-            const PetscInt* cols;
-            PetscCall(ISGetLocalSize(isCol[c], &nc));
-            PetscCall(ISGetIndices(isCol[c], &cols));
-            PetscCall(VecSet(v, 0.0));
-            for (PetscInt k = 0; k < nc; ++k)
+            PetscCall(MatDestroy(&Sp));
+            PetscViewer lv;
+            PetscCall(PetscViewerBinaryOpen(PETSC_COMM_SELF, loadFile, FILE_MODE_READ, &lv));
+            PetscCall(MatCreate(PETSC_COMM_SELF, &Sp));
+            PetscCall(MatSetType(Sp, MATSEQAIJ));
+            PetscCall(MatLoad(Sp, lv));
+            PetscCall(PetscViewerDestroy(&lv));
+            nColors = 0;
+        }
+        else
+        {
+            const PetscInt *ia, *ja;
+            PetscInt nrow;
+            PetscBool done;
+            PetscCall(MatGetRowIJ(P3, 0, PETSC_FALSE, PETSC_FALSE, &nrow, &ia, &ja, &done));
+            PetscCheck(done, PETSC_COMM_SELF, PETSC_ERR_SUP, "MatGetRowIJ failed");
+
+            Vec v, y;
+            PetscCall(MatCreateVecs(J, &v, &y));
+            // One-sided differences with explicit residual evaluations, as in the krylov exporter's (exact) dense J dump:
+            // F0 = F(U) once, then one F(U + h v_c) per colour. (Probing through MatMult on the central-difference MFFD
+            // returned (F(U+hv) - F(U))/(2h), i.e. 0.5 C_J plus corrupted entries; see reports/phase4/SCHUR.md 3.2.)
+            SNES snes = (SNES)sctx;
+            Vec U, Uw, F0;
+            PetscCall(SNESGetSolution(snes, &U));
+            PetscCall(VecDuplicate(U, &Uw));
+            PetscCall(VecDuplicate(U, &F0));
+            // Each residual is evaluated npass times and the last one is used (S4F_SCHUR_JPP_NPASS, default 2): a single
+            // evaluation at a new argument was found to respond only on the compact stencil (an internal field lags one call).
+            PetscInt npass = 2;
+            if (const char* np_ = std::getenv("S4F_SCHUR_JPP_NPASS")) npass = std::atoi(np_);
+            for (PetscInt k = 0; k < npass; ++k) PetscCall(SNESComputeFunction(snes, U, F0));
+            PetscReal unorm;
+            PetscCall(VecNorm(U, NORM_INFINITY, &unorm));
+            PetscReal hfac = 1e-6;
+            if (const char* hf = std::getenv("S4F_SCHUR_JPP_H")) hfac = std::atof(hf);
+            const PetscReal h = hfac*PetscMax(1.0, unorm);
+            for (PetscInt c = 0; c < nColors; ++c)
             {
-                PetscCall(VecSetValue(v, bs*cols[k] + bs - 1, 1.0, INSERT_VALUES));
-            }
-            PetscCall(VecAssemblyBegin(v));
-            PetscCall(VecAssemblyEnd(v));
-            // a fresh zero output vector for every product (as in the krylov exporter's dense J dump): with this
-            // MFFD/residual pair a reused output vector carries stale entries that are amplified by 1/(2h)
-            PetscCall(VecWAXPY(Uw, h, v, U));
-            PetscCall(VecZeroEntries(y));
-            PetscCall(SNESComputeFunction(snes, Uw, y));
-            PetscCall(VecAXPY(y, -1.0, F0));
-            PetscCall(VecScale(y, 1.0/h));
-            const PetscScalar* ya;
-            PetscCall(VecGetArrayRead(y, &ya));
-            for (PetscInt k = 0; k < nc; ++k)
-            {
-                const PetscInt i = cols[k];
-                // P symmetric (face-adjacency powers): rows of column i = columns of row i
-                for (PetscInt q = ia[i]; q < ia[i + 1]; ++q)
+                PetscInt nc;
+                const PetscInt* cols;
+                PetscCall(ISGetLocalSize(isCol[c], &nc));
+                PetscCall(ISGetIndices(isCol[c], &cols));
+                PetscCall(VecSet(v, 0.0));
+                for (PetscInt k = 0; k < nc; ++k)
                 {
-                    const PetscInt r = ja[q];
-                    PetscCall(MatSetValue(Sp, r, i, ya[bs*r + bs - 1], INSERT_VALUES));
+                    PetscCall(VecSetValue(v, bs*cols[k] + bs - 1, 1.0, INSERT_VALUES));
                 }
+                PetscCall(VecAssemblyBegin(v));
+                PetscCall(VecAssemblyEnd(v));
+                // a fresh zero output vector for every product (as in the krylov exporter's dense J dump): with this
+                // MFFD/residual pair a reused output vector carries stale entries that are amplified by 1/(2h)
+                PetscCall(VecWAXPY(Uw, h, v, U));
+                PetscCall(VecZeroEntries(y));
+                for (PetscInt k = 0; k < npass; ++k) PetscCall(SNESComputeFunction(snes, Uw, y));
+                PetscCall(VecAXPY(y, -1.0, F0));
+                PetscCall(VecScale(y, 1.0/h));
+                const PetscScalar* ya;
+                PetscCall(VecGetArrayRead(y, &ya));
+                for (PetscInt k = 0; k < nc; ++k)
+                {
+                    const PetscInt i = cols[k];
+                    // P symmetric (face-adjacency powers): rows of column i = columns of row i
+                    for (PetscInt q = ia[i]; q < ia[i + 1]; ++q)
+                    {
+                        const PetscInt r = ja[q];
+                        PetscCall(MatSetValue(Sp, r, i, ya[bs*r + bs - 1], INSERT_VALUES));
+                    }
+                }
+                PetscCall(VecRestoreArrayRead(y, &ya));
+                PetscCall(ISRestoreIndices(isCol[c], &cols));
             }
-            PetscCall(VecRestoreArrayRead(y, &ya));
-            PetscCall(ISRestoreIndices(isCol[c], &cols));
-        }
-        PetscCall(MatRestoreRowIJ(P3, 0, PETSC_FALSE, PETSC_FALSE, &nrow, &ia, &ja, &done));
-        PetscCall(MatAssemblyBegin(Sp, MAT_FINAL_ASSEMBLY));
-        PetscCall(MatAssemblyEnd(Sp, MAT_FINAL_ASSEMBLY));
+            PetscCall(MatRestoreRowIJ(P3, 0, PETSC_FALSE, PETSC_FALSE, &nrow, &ia, &ja, &done));
+            PetscCall(MatAssemblyBegin(Sp, MAT_FINAL_ASSEMBLY));
+            PetscCall(MatAssemblyEnd(Sp, MAT_FINAL_ASSEMBLY));
 
-        {
-            PetscReal nrm;
-            PetscCall(MatNorm(Sp, NORM_FROBENIUS, &nrm));
-            PetscCheck(PetscIsNormalReal(nrm), PETSC_COMM_SELF, PETSC_ERR_FP, "S4F_SCHUR_JPP: probed C_J is not finite (%g)", (double)nrm);
-        }
-        // + gamma w diag(rowsum A_pp)   ( = - gamma w diag(m) )
-        Vec d;
-        PetscCall(MatCreateVecs(App, &d, NULL));
-        PetscCall(MatGetRowSum(App, d));
-        PetscCall(VecScale(d, gammaW));
-        PetscCall(MatDiagonalSet(Sp, d, ADD_VALUES));
+            {
+                PetscReal nrm;
+                PetscCall(MatNorm(Sp, NORM_FROBENIUS, &nrm));
+                PetscCheck(PetscIsNormalReal(nrm), PETSC_COMM_SELF, PETSC_ERR_FP, "S4F_SCHUR_JPP: probed C_J is not finite (%g)", (double)nrm);
+            }
+            // + gamma w diag(rowsum A_pp)   ( = - gamma w diag(m) )
+            Vec d;
+            PetscCall(MatCreateVecs(App, &d, NULL));
+            PetscCall(MatGetRowSum(App, d));
+            PetscCall(VecScale(d, gammaW));
+            PetscCall(MatDiagonalSet(Sp, d, ADD_VALUES));
 
-        PetscCall(VecDestroy(&d));
-        PetscCall(VecDestroy(&v));
-        PetscCall(VecDestroy(&y));
-        // restore the model state to the base U (residual evaluations may leave fields at the last argument)
-        PetscCall(SNESComputeFunction(snes, U, F0));
-        PetscCall(VecDestroy(&F0));
-        PetscCall(VecDestroy(&Uw));
+            PetscCall(VecDestroy(&d));
+            PetscCall(VecDestroy(&v));
+            PetscCall(VecDestroy(&y));
+            // restore the model state to the base U (residual evaluations may leave fields at the last argument)
+            for (PetscInt k = 0; k < npass; ++k) PetscCall(SNESComputeFunction(snes, U, F0));
+            PetscCall(VecDestroy(&F0));
+            PetscCall(VecDestroy(&Uw));
+        }
         PetscCall(ISColoringRestoreIS(isc, PETSC_USE_POINTER, &isCol));
         PetscCall(ISColoringDestroy(&isc));
         PetscCall(MatDestroy(&P3));
@@ -177,7 +196,7 @@ static PetscErrorCode s4fSchurJppPreSolve(KSP ksp, Vec, Vec, void* sctx)
             PetscPrintf
             (
                 PETSC_COMM_SELF,
-                "S4F_SchurJpp: np %" PetscInt_FMT " colours (residual evals %" PetscInt_FMT " + 2)"
+                "S4F_SchurJpp: np %" PetscInt_FMT " colours %" PetscInt_FMT " (residual evals = npass x (colours + 2))"
                 " nnz %.0f gammaW %g setup %.4f s\n",
                 np, nColors, info.nz_used, (double)gammaW, (double)(t1 - t0)
             )
