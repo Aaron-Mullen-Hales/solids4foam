@@ -84,6 +84,13 @@ private:
     //- Number of non-constant monomials, C(p+2,2)-1
     const label nCoefficients_;
 
+    //- Exponent k of the face weight w_q d^k of the Wang functional
+    //  (optional dictionary entry functionalLengthPower). The default
+    //  k = -1 is Wang's w_q/d; k = 1 gives an L2-type (mass-scaled)
+    //  functional, used by the pressure-defect stabilisation of the
+    //  solid model
+    const label functionalLengthPower_;
+
     //- Monomial exponents (m,n) of delta_x^m delta_y^n, graded order
     List<FixedList<label, 2>> exponents_;
 
@@ -202,6 +209,23 @@ public:
     label nCoefficients() const
     {
         return nCoefficients_;
+    }
+
+    //- Exponent k of the functional face weight w_q d^k
+    label functionalLengthPower() const
+    {
+        return functionalLengthPower_;
+    }
+
+    //- Face weight of the Wang functional at one quadrature point:
+    //  w_q/d for the default k = -1 (bit-identical to the original
+    //  expression), w_q d^k otherwise
+    scalar functionalFaceScale(const scalar w, const scalar d) const
+    {
+        return
+            functionalLengthPower_ == -1
+          ? w/d
+          : w*pow(d, scalar(functionalLengthPower_));
     }
 
     //- Monomial exponents in coefficient order
@@ -351,6 +375,29 @@ public:
         const List<vectorField>& coefficients,
         List<vectorField>& result
     ) const;
+
+    //- Partial derivative of the scalar Wang functional with respect to
+    //  the cell averages at fixed coefficients,
+    //      result_P = sum_{f of P} sum_q w_q d^k [p_h]_fq (+1 owner, -1
+    //      neighbour),
+    //  [p_h] the jump of the polynomial values. Internal faces only (the
+    //  scalar functional has no boundary term here). At the minimising
+    //  coefficients this is the gradient of the reduced functional
+    //  J*(p) = min_b J(p, b) (envelope theorem): a conservative face sum
+    //  whose reduced Jacobian is the positive semi-definite Schur
+    //  complement of the functional Hessian, zero on the cell averages of
+    //  global polynomials of degree <= polynomialOrder
+    void functionalCellAverageGradient
+    (
+        const scalarField& cellAverages,
+        const List<scalarField>& coefficients,
+        scalarField& result
+    ) const;
+
+    //- Sum of the functional face weights over the quadrature points of
+    //  each internal face, sum_q w_q d^k (the value-jump Laplacian
+    //  coefficient, e.g. for an assembled preconditioner)
+    tmp<scalarField> functionalFaceWeights() const;
 
     //- Apply A_rec, the coefficient-only Hessian of the Wang functional
     void coefficientOperator

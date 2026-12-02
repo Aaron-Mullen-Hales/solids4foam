@@ -242,6 +242,10 @@ compactVariationalReconstruction::compactVariationalReconstruction
     leastSquaresScheme(mesh),
     polynomialOrder_(readLabel(dict.lookup("polynomialOrder"))),
     nCoefficients_(nNonConstantMonomials(polynomialOrder_, 2)),
+    functionalLengthPower_
+    (
+        dict.lookupOrDefault<label>("functionalLengthPower", -1)
+    ),
     exponents_(),
     mechanicsQuadrature_(mesh, polynomialOrder_, polynomialOrder_ - 1),
     variationalQuadrature_(mesh, polynomialOrder_, 2*polynomialOrder_),
@@ -278,6 +282,19 @@ compactVariationalReconstruction::compactVariationalReconstruction
         FatalErrorInFunction
             << "Internal coefficient-count inconsistency"
             << abort(FatalError);
+    }
+
+    if (functionalLengthPower_ != -1 && functionalLengthPower_ != 1)
+    {
+        FatalErrorInFunction
+            << "functionalLengthPower must be -1 (Wang, w/d) or 1 (w d); "
+            << "received " << functionalLengthPower_ << abort(FatalError);
+    }
+
+    if (functionalLengthPower_ != -1)
+    {
+        Info<< typeName << ": functional face weight w_q d^"
+            << functionalLengthPower_ << endl;
     }
 
     generateExponents();
@@ -732,7 +749,8 @@ void compactVariationalReconstruction::reconstructionResidualImpl
                 }
             }
 
-            const scalar scale = weights[faceI][qI]/d;
+            const scalar scale =
+                functionalFaceScale(weights[faceI][qI], d);
             forAll(coefficients, coeffI)
             {
                 Type contributionP = pTraits<Type>::zero;
@@ -798,7 +816,8 @@ void compactVariationalReconstruction::reconstructionResidualImpl
                     jump += coefficients[coeffI][cellP]*phi[coeffI];
                 }
 
-                const scalar scale = weights[faceI][qI]/d;
+                const scalar scale =
+                    functionalFaceScale(weights[faceI][qI], d);
                 forAll(coefficients, coeffI)
                 {
                     result[coeffI][cellP] += scale*jump*phi[coeffI];
@@ -959,6 +978,81 @@ void compactVariationalReconstruction::reconstructionResidual
         boundaryValues,
         result
     );
+}
+
+
+void compactVariationalReconstruction::functionalCellAverageGradient
+(
+    const scalarField& cellAverages,
+    const List<scalarField>& coefficients,
+    scalarField& result
+) const
+{
+    checkState(cellAverages, coefficients);
+
+    result.setSize(mesh_.nCells());
+    result = 0.0;
+
+    const CompactListList<point>& points =
+        variationalQuadrature_.faceQuadPoints();
+    const CompactListList<scalar>& weights =
+        variationalQuadrature_.faceQuadWeights();
+    const labelUList& owner = mesh_.owner();
+    const labelUList& neighbour = mesh_.neighbour();
+    const vectorField& centres = mesh_.C();
+
+    for (label faceI = 0; faceI < mesh_.nInternalFaces(); ++faceI)
+    {
+        const label cellP = owner[faceI];
+        const label cellN = neighbour[faceI];
+        const scalar d = mag(centres[cellN] - centres[cellP]);
+
+        forAll(points[faceI], qI)
+        {
+            const basisList phiP = basisValues(cellP, points[faceI][qI]);
+            const basisList phiN = basisValues(cellN, points[faceI][qI]);
+
+            scalar jump = cellAverages[cellP] - cellAverages[cellN];
+            forAll(coefficients, coeffI)
+            {
+                jump +=
+                    coefficients[coeffI][cellP]*phiP[coeffI]
+                  - coefficients[coeffI][cellN]*phiN[coeffI];
+            }
+
+            const scalar flux =
+                functionalFaceScale(weights[faceI][qI], d)*jump;
+            result[cellP] += flux;
+            result[cellN] -= flux;
+        }
+    }
+}
+
+
+tmp<scalarField>
+compactVariationalReconstruction::functionalFaceWeights() const
+{
+    tmp<scalarField> tResult(new scalarField(mesh_.nInternalFaces(), 0.0));
+    scalarField& result = tResult.ref();
+
+    const CompactListList<scalar>& weights =
+        variationalQuadrature_.faceQuadWeights();
+    const labelUList& owner = mesh_.owner();
+    const labelUList& neighbour = mesh_.neighbour();
+    const vectorField& centres = mesh_.C();
+
+    forAll(result, faceI)
+    {
+        const scalar d =
+            mag(centres[neighbour[faceI]] - centres[owner[faceI]]);
+
+        forAll(weights[faceI], qI)
+        {
+            result[faceI] += functionalFaceScale(weights[faceI][qI], d);
+        }
+    }
+
+    return tResult;
 }
 
 

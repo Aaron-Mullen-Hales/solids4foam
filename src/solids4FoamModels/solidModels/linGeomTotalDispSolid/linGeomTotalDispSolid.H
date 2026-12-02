@@ -170,6 +170,19 @@ class linGeomTotalDispSolid
         //  div(p I) actually uses; the paper branch's choice)
         const word pressureGradientJacobian_;
 
+        //- Coefficient gamma of the optional pressure-defect stabilisation
+        //  of the compact mixed formulation (default 0 = off). Adds
+        //      -(gamma/(2 mu_ref)) dJ_p/dp_P
+        //  to the extensive pressure equation, J_p the compact pressure-
+        //  reconstruction functional with face weights w_q d (requires
+        //  highOrderCoeffs.pressure.functionalLengthPower 1). After the
+        //  pressure coefficients are eliminated the term is
+        //  -(gamma/(2 mu_ref)) S_J p with S_J the positive semi-definite
+        //  Schur complement of the functional Hessian: conservative, no
+        //  boundary closure, zero on global polynomials of the
+        //  reconstruction degree, mass-scaled (h-independent strength)
+        const scalar pressureDefectStabilisation_;
+
 #ifdef USE_PETSC
         //- Optional block preconditioner of the compact state, selected by
         //  compactPreconditioner { variant diag|lower|upper|full; } and used

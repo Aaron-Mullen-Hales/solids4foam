@@ -299,6 +299,38 @@ void linGeomTotalDispSolid::setPressureScaling()
             << abort(FatalError);
     }
 
+    if (pressureDefectStabilisation_ < 0)
+    {
+        FatalErrorInFunction
+            << "pressureDefectStabilisation must be non-negative, found "
+            << pressureDefectStabilisation_ << abort(FatalError);
+    }
+
+    if (pressureDefectStabilisation_ > 0)
+    {
+        if (!compactPressure_)
+        {
+            FatalErrorInFunction
+                << "pressureDefectStabilisation requires the compact "
+                << "variational mixed formulation with a compact pressure "
+                << "reconstruction (highOrderCoeffs.pressure.type "
+                << "compactVariational)" << abort(FatalError);
+        }
+
+        if (compactPressureReconstruction().functionalLengthPower() != 1)
+        {
+            FatalErrorInFunction
+                << "pressureDefectStabilisation requires "
+                << "highOrderCoeffs.pressure.functionalLengthPower 1 "
+                << "(mass-scaled functional w_q d); found "
+                << compactPressureReconstruction().functionalLengthPower()
+                << abort(FatalError);
+        }
+
+        Info<< "Pressure-defect stabilisation: gamma = "
+            << pressureDefectStabilisation_ << endl;
+    }
+
     // Volume-weighted average of 2*mu (the paper branch averages impK,
     // which is 2*mu there)
     const scalarField twoMu
@@ -625,7 +657,8 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian
                 reconstruction.basisRows(cellP, points[faceI][qI], d, n);
             const compactVariationalReconstruction::BasisRows rowsN =
                 reconstruction.basisRows(cellN, points[faceI][qI], d, n);
-            const scalar scale = weights[faceI][qI]/d;
+            const scalar scale =
+                reconstruction.functionalFaceScale(weights[faceI][qI], d);
 
             for (label rowCoeff = 0; rowCoeff < nCoeff; ++rowCoeff)
             {
@@ -716,7 +749,12 @@ label linGeomTotalDispSolid::insertCompactCoefficientJacobian
             {
                 const compactVariationalReconstruction::basisList phi =
                     reconstruction.basisValues(cellP, points[faceI][qI]);
-                const scalar scale = weights[faceI][qI]/d;
+                const scalar scale =
+                    reconstruction.functionalFaceScale
+                    (
+                        weights[faceI][qI],
+                        d
+                    );
 
                 for (label rowCoeff = 0; rowCoeff < nCoeff; ++rowCoeff)
                 {
@@ -1396,6 +1434,13 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
         solidModelDict().lookupOrDefault<word>
         (
             "pressureGradientJacobian", "leastSquares"
+        )
+    ),
+    pressureDefectStabilisation_
+    (
+        solidModelDict().lookupOrDefault<scalar>
+        (
+            "pressureDefectStabilisation", 0.0
         )
     ),
 #ifdef USE_PETSC
@@ -2184,6 +2229,22 @@ label linGeomTotalDispSolid::formResidual
         // Make residual extensive
         pressureResidual *= mesh.V();
 
+        if (pressureDefectStabilisation_ > 0)
+        {
+            // -(gamma/(2 mu_ref)) dJ_p/dp at the current pressure
+            // coefficients: the gradient of the reduced (projection-defect)
+            // functional, see pressureDefectStabilisation_
+            scalarField defectGradient;
+            compactPressureReconstruction().functionalCellAverageGradient
+            (
+                p.primitiveField(),
+                compactPressureCoefficients_,
+                defectGradient
+            );
+            pressureResidual -=
+                (pressureDefectStabilisation_/twoMuRef_)*defectGradient;
+        }
+
         if (pressureGauge_ == "meanZero")
         {
             // V_P*mean(p)/(2 mu_ref): pins the constant-pressure mode
@@ -2387,6 +2448,24 @@ label linGeomTotalDispSolid::insertPressureJacobian
           - fvm::Sp(rKappa_, p)
           + one*pressureStabilisation().scalarJacobian(p, &rAUf())
         );
+
+        if (pressureDefectStabilisation_ > 0)
+        {
+            // Value-jump (cell-average) part of the defect stabilisation:
+            // -(gamma/(2 mu_ref)) sum_f c_f (p_P - p_N), c_f = sum_q w_q d.
+            // The coefficient part (through b) is left to the
+            // matrix-free operator
+            fvScalarMatrix defectJ
+            (
+                p,
+                rKappa_.dimensions()*p.dimensions()*dimVolume
+            );
+            defectJ.upper() =
+                (pressureDefectStabilisation_/twoMuRef_)
+               *compactPressureReconstruction().functionalFaceWeights();
+            defectJ.negSumDiag();
+            approxPressureJ += defectJ;
+        }
 
         if (pressureRowScale*pScale != 1.0)
         {
