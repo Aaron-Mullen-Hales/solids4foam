@@ -236,6 +236,7 @@ numerics/cellPointLeastSquaresVectors/cellPointLeastSquaresVectors.C
 numerics/deltaVectors/deltaVectors.C
 numerics/foamPetscSnesHelper/foamPetscSnesHelper.C
 numerics/compactMixedPreconditioner/compactMixedPreconditioner.C
+numerics/pressureProjectionDefect/pressureProjectionDefect.C
 numerics/foamPetscSnesHelper/foamPetscSnesHelperEnums.C
 numerics/foamPetscSnesHelper/petscUtils.C
 numerics/foamPetscSnesHelper/petscErrorHandling.C

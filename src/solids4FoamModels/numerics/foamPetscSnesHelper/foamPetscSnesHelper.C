@@ -29,6 +29,8 @@ License
 #include "petscErrorHandling.H"
 #include <petsc/private/pcimpl.h>
 #include "petscdmshell.h"
+#include <algorithm>
+#include <vector>
 #ifdef OPENFOAM_NOT_EXTEND
     #include "symmetryPlaneFvPatchFields.H"
 #endif
@@ -206,6 +208,88 @@ namespace
                 "-s4f_dump_jacobian: cannot open %s", fileName
             );
         }
+        // Optional column colouring, -s4f_dump_jacobian_colouring <file>:
+        // the file holds n integers, the colour of every column. Columns of
+        // one colour are perturbed together and the compressed columns
+        // "row colour value" are written (header "n nColours coloured");
+        // the caller recovers J from a sparsity pattern in which no row
+        // couples two columns of the same colour.
+        char colourFile[PETSC_MAX_PATH_LEN];
+        PetscBool coloured = PETSC_FALSE;
+        PetscCall
+        (
+            PetscOptionsGetString
+            (
+                NULL, NULL, "-s4f_dump_jacobian_colouring", colourFile,
+                sizeof(colourFile), &coloured
+            )
+        );
+        if (coloured)
+        {
+            FILE* cf = fopen(colourFile, "r");
+            if (!cf)
+            {
+                fclose(out);
+                SETERRQ
+                (
+                    PETSC_COMM_SELF, PETSC_ERR_FILE_OPEN,
+                    "-s4f_dump_jacobian_colouring: cannot open %s", colourFile
+                );
+            }
+            std::vector<int> colour(n, -1);
+            int nColours = 0;
+            for (PetscInt j = 0; j < n; ++j)
+            {
+                if (fscanf(cf, "%d", &colour[j]) != 1 || colour[j] < 0)
+                {
+                    fclose(cf);
+                    fclose(out);
+                    SETERRQ
+                    (
+                        PETSC_COMM_SELF, PETSC_ERR_FILE_READ,
+                        "-s4f_dump_jacobian_colouring: bad entry %d",
+                        int(j)
+                    );
+                }
+                nColours = std::max(nColours, colour[j] + 1);
+            }
+            fclose(cf);
+            fprintf(out, "%d %d coloured\n", int(n), nColours);
+            for (int c = 0; c < nColours; ++c)
+            {
+                for (int s = 0; s < 2; ++s)
+                {
+                    PetscCall(VecCopy(x, xp));
+                    for (PetscInt j = 0; j < n; ++j)
+                    {
+                        if (colour[j] == c)
+                        {
+                            PetscCall
+                            (
+                                VecSetValue(xp, j, s == 0 ? h : -h, ADD_VALUES)
+                            );
+                        }
+                    }
+                    PetscCall(VecAssemblyBegin(xp));
+                    PetscCall(VecAssemblyEnd(xp));
+                    user->solMod_.formResidual(s == 0 ? fp : fm, xp);
+                }
+                PetscCall(VecAXPY(fp, -1.0, fm));
+                PetscCall(VecScale(fp, 0.5/h));
+                const PetscScalar* col;
+                PetscCall(VecGetArrayRead(fp, &col));
+                for (PetscInt i = 0; i < n; ++i)
+                {
+                    if (col[i] != 0.0)
+                    {
+                        fprintf(out, "%d %d %.17g\n", int(i), c, col[i]);
+                    }
+                }
+                PetscCall(VecRestoreArrayRead(fp, &col));
+            }
+        }
+        else
+        {
         fprintf(out, "%d\n", int(n));
         for (PetscInt j = 0; j < n; ++j)
         {
@@ -230,6 +314,7 @@ namespace
                 }
             }
             PetscCall(VecRestoreArrayRead(fp, &col));
+        }
         }
         fclose(out);
 

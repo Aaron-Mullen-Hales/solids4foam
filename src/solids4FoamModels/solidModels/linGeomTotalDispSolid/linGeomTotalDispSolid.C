@@ -85,6 +85,67 @@ linGeomTotalDispSolid::compactPressureReconstruction() const
 }
 
 
+const pressureProjectionDefect&
+linGeomTotalDispSolid::projectionDefect() const
+{
+    if (!projectionDefectPtr_.valid())
+    {
+        const dictionary coeffs
+        (
+            solidModelDict().subOrEmptyDict("pressureProjectionDefectCoeffs")
+        );
+
+        // Defaults from the pressure reconstruction
+        label order = 1;
+        word method = "lowOrder";
+        if (solidModelDict().found("highOrderCoeffs"))
+        {
+            const dictionary& ho = solidModelDict().subDict("highOrderCoeffs");
+            if (ho.found("pressure"))
+            {
+                const dictionary& pd = ho.subDict("pressure");
+                order = pd.lookupOrDefault<label>("polynomialOrder", 1);
+                method = pd.lookupOrDefault<word>("type", "lowOrder");
+            }
+        }
+        order = coeffs.lookupOrDefault<label>("order", order);
+        const word kind
+        (
+            coeffs.lookupOrDefault<word>
+            (
+                "kind",
+                (method == "movingLeastSquares" || method == "lowOrder")
+              ? "point" : "average"
+            )
+        );
+
+        projectionDefectPtr_.reset
+        (
+            new pressureProjectionDefect
+            (
+                mesh(),
+                order,
+                kind,
+                coeffs.lookupOrDefault<scalar>("ratio", 2.0),
+                coeffs.lookupOrDefault<word>("rows", "all"),
+                coeffs.lookupOrDefault<word>("patchCells", "all")
+            )
+        );
+
+        Info<< "Pressure projection-defect penalty: gamma = "
+            << pressureProjectionDefect_ << ", order " << order
+            << ", kind " << kind << ", rows "
+            << projectionDefectPtr_().nRows() << ", patch sizes "
+            << projectionDefectPtr_().minStencil() << "-"
+            << projectionDefectPtr_().maxStencil()
+            << ", max scaled-Vandermonde condition "
+            << projectionDefectPtr_().maxCondition() << endl;
+    }
+
+    return projectionDefectPtr_();
+}
+
+
 bool linGeomTotalDispSolid::selectCompactPressure() const
 {
     if (!compactVariational_ || !solvePressure())
@@ -329,6 +390,13 @@ void linGeomTotalDispSolid::setPressureScaling()
 
         Info<< "Pressure-defect stabilisation: gamma = "
             << pressureDefectStabilisation_ << endl;
+    }
+
+    if (pressureProjectionDefect_ < 0)
+    {
+        FatalErrorInFunction
+            << "pressureProjectionDefect must be non-negative, found "
+            << pressureProjectionDefect_ << abort(FatalError);
     }
 
     // Volume-weighted average of 2*mu (the paper branch averages impK,
@@ -1443,6 +1511,14 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             "pressureDefectStabilisation", 0.0
         )
     ),
+    pressureProjectionDefect_
+    (
+        solidModelDict().lookupOrDefault<scalar>
+        (
+            "pressureProjectionDefect", 0.0
+        )
+    ),
+    projectionDefectPtr_(),
 #ifdef USE_PETSC
     compactPreconditionerPtr_(),
 #endif
@@ -2245,6 +2321,15 @@ label linGeomTotalDispSolid::formResidual
                 (pressureDefectStabilisation_/twoMuRef_)*defectGradient;
         }
 
+        if (pressureProjectionDefect_ > 0)
+        {
+            // -(gamma/(2 mu_ref)) R^T V R p: polynomial-preserving
+            // projection-defect penalty (see pressureProjectionDefect_)
+            pressureResidual -=
+                (pressureProjectionDefect_/twoMuRef_)
+               *projectionDefect().penalty(p.primitiveField());
+        }
+
         if (pressureGauge_ == "meanZero")
         {
             // V_P*mean(p)/(2 mu_ref): pins the constant-pressure mode
@@ -2465,6 +2550,23 @@ label linGeomTotalDispSolid::insertPressureJacobian
                *compactPressureReconstruction().functionalFaceWeights();
             defectJ.negSumDiag();
             approxPressureJ += defectJ;
+        }
+
+        if (pressureProjectionDefect_ > 0)
+        {
+            // Face-neighbour part of -(gamma/(2 mu_ref)) R^T V R (the wider
+            // entries are left to the matrix-free operator)
+            scalarField pdDiag;
+            scalarField pdUpper;
+            projectionDefect().compactPattern(pdDiag, pdUpper);
+            fvScalarMatrix pdJ
+            (
+                p,
+                rKappa_.dimensions()*p.dimensions()*dimVolume
+            );
+            pdJ.diag() = -(pressureProjectionDefect_/twoMuRef_)*pdDiag;
+            pdJ.upper() = -(pressureProjectionDefect_/twoMuRef_)*pdUpper;
+            approxPressureJ += pdJ;
         }
 
         if (pressureRowScale*pScale != 1.0)

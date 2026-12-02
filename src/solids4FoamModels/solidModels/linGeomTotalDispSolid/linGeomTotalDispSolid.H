@@ -45,6 +45,7 @@ SourceFiles
 #include "hofvc.H"
 #include "compactVariationalReconstruction.H"
 #include "compactMixedPreconditioner.H"
+#include "pressureProjectionDefect.H"
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -183,6 +184,23 @@ class linGeomTotalDispSolid
         //  reconstruction degree, mass-scaled (h-independent strength)
         const scalar pressureDefectStabilisation_;
 
+        //- Coefficient gamma of the optional polynomial-preserving
+        //  projection-defect penalty (default 0 = off; any mixed
+        //  formulation, 2-D, serial). Adds
+        //      -(gamma/(2 mu_ref)) (R^T V R p)_P
+        //  to the extensive pressure equation, R the defect of every cell
+        //  pressure against a degree-k least-squares prediction from a patch
+        //  of nearby cells (see pressureProjectionDefect). Settings in the
+        //  optional sub-dictionary pressureProjectionDefectCoeffs: order
+        //  (default: highOrderCoeffs.pressure.polynomialOrder, else 1), kind
+        //  point|average (default: point for moving least squares and low
+        //  order, average otherwise), ratio (default 2), rows all|boundary,
+        //  patchCells all|interior
+        const scalar pressureProjectionDefect_;
+
+        //- The projection-defect operator, built on first use
+        mutable autoPtr<pressureProjectionDefect> projectionDefectPtr_;
+
 #ifdef USE_PETSC
         //- Optional block preconditioner of the compact state, selected by
         //  compactPreconditioner { variant diag|lower|upper|full; } and used
@@ -208,6 +226,9 @@ class linGeomTotalDispSolid
         //- Return the compact variational reconstruction of the pressure
         const compactVariationalReconstruction&
         compactPressureReconstruction() const;
+
+        //- Return the projection-defect operator (built on first use)
+        const pressureProjectionDefect& projectionDefect() const;
 
         //- True if the dictionary selects a compact variational pressure
         //  reconstruction for the mixed compact formulation
