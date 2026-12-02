@@ -281,6 +281,39 @@ public:
                 Mat jac,       // Jacobian
                 const Vec x    // Solution
             );
+
+            // RESEARCH (land-schur phase 5, opt-in; used only by
+            // numerics/schurJpp when S4F_SCHUR_JPP_ASSEMBLE is set).
+            // Implemented in nonLinGeomTotalLagTotalDispSolidSchurPp.C
+
+            //- Assemble C_J, the exact pressure-pressure block of the
+            //  residual Jacobian in the solver's algebraic coordinates
+            //  (rows: scaled pressure equations, columns: scaled pressure
+            //  unknowns), as a new AIJ matrix on the global cell numbering.
+            //  If massDiag is not null, also return its compressibility
+            //  diagonal -s_eq*s_u*V*kappa as a new Vec
+            label assemblePressureJacobianBlock(Mat* CJ, Vec* massDiag) const;
+
+            //- Action of the same block through the residual code path
+            //  (stabilisation model update + cellScalar), for checks:
+            //  y = s_eq*V*(-kappa*q + c(q)), q = s_u*qHat, with homogeneous
+            //  p boundary conditions. Restores the stabilisation cache to
+            //  the current p afterwards
+            label pressureBlockActionByResidualCode
+            (
+                const scalarField& qHat,
+                scalarField& y
+            ) const;
+
+            //- Values of every input of C_J (rAUf, V, |Sf|, deltaCoeffs,
+            //  kappa, p boundary coefficients, scales): C_J is unchanged
+            //  while these are unchanged (reuse rule)
+            tmp<scalarField> pressureJacobianInputs() const;
+
+            //- w = 3*K_ref/(4*mu_ref), the weight of the reference pressure
+            //  mass W = w*diag(m); K_ref = volume average of 1/kappa,
+            //  mu_ref = twoMuRef/2
+            scalar pressureMassWeight() const;
 #endif // USE_PETSC
 
             //- Traction boundary surface normal gradient
