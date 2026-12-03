@@ -198,6 +198,24 @@ class linGeomTotalDispSolid
         //  patchCells all|interior
         const scalar pressureProjectionDefect_;
 
+        //- Weight beta of the optional pressure-reconstruction traction-
+        //  boundary term (default 0 = off; compact variational mixed
+        //  formulation with a compact pressure reconstruction). On every
+        //  solidTraction face f of cell P it adds to the pressure
+        //  reconstruction (b) rows, before the 1/F_ref row scaling, the
+        //  boundary term of the pressure functional
+        //      beta sum_q w_q d_f [p_P(x_q) - 2 mu n.dev(eps(u_P)).n
+        //                          + n.t(x_q)] phi_k(x_q),
+        //  d_f = 2 |(x_f - x_P).n| and w_q the mechanics face quadrature
+        //  (the traction data points). The bracket vanishes for every exact
+        //  (u, p) pair whose cell polynomials reproduce the solution, so the
+        //  term keeps polynomial reproduction; it changes neither the
+        //  momentum nor the pressure rows (prescribed total traction and
+        //  finite-volume conservation are unchanged). beta is dimensionless
+        //  relative to an internal face of the functional. Residual only:
+        //  the compactPreconditioner does not include it
+        const scalar pressureTractionBoundary_;
+
         //- The projection-defect operator, built on first use
         mutable autoPtr<pressureProjectionDefect> projectionDefectPtr_;
 
@@ -275,6 +293,15 @@ class linGeomTotalDispSolid
         //- Overwrite the non-fixed boundary values of p with the trace of
         //  the pressure reconstruction; no-op for a low-order face pressure
         void setReconstructedPressureBoundaryValues(volScalarField& p) const;
+
+        //- Add the pressure-reconstruction traction-boundary term (see
+        //  pressureTractionBoundary_) to the unscaled pressure
+        //  reconstruction residual
+        void addPressureTractionBoundaryTerm
+        (
+            const scalarField& pCellAverages,
+            List<scalarField>& result
+        ) const;
 
 #ifdef USE_PETSC
         //- Copy compact coefficient state from a PETSc solution vector

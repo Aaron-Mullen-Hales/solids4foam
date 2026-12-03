@@ -392,6 +392,28 @@ void linGeomTotalDispSolid::setPressureScaling()
             << pressureDefectStabilisation_ << endl;
     }
 
+    if (pressureTractionBoundary_ < 0)
+    {
+        FatalErrorInFunction
+            << "pressureTractionBoundary must be non-negative, found "
+            << pressureTractionBoundary_ << abort(FatalError);
+    }
+
+    if (pressureTractionBoundary_ > 0)
+    {
+        if (!compactPressure_)
+        {
+            FatalErrorInFunction
+                << "pressureTractionBoundary requires the compact "
+                << "variational mixed formulation with a compact pressure "
+                << "reconstruction (highOrderCoeffs.pressure.type "
+                << "compactVariational)" << abort(FatalError);
+        }
+
+        Info<< "Pressure-reconstruction traction-boundary term: beta = "
+            << pressureTractionBoundary_ << endl;
+    }
+
     if (pressureProjectionDefect_ < 0)
     {
         FatalErrorInFunction
@@ -486,6 +508,101 @@ void linGeomTotalDispSolid::extractPressure
     p.correctBoundaryConditions();
 }
 #endif
+
+
+void linGeomTotalDispSolid::addPressureTractionBoundaryTerm
+(
+    const scalarField& pCellAverages,
+    List<scalarField>& result
+) const
+{
+    const compactVariationalReconstruction& pRec =
+        compactPressureReconstruction();
+    const compactVariationalReconstruction& uRec = compactReconstruction();
+
+    // Traction data live at the mechanics face quadrature points
+    const CompactListList<point>& points = uRec.quadrature().faceQuadPoints();
+    const CompactListList<scalar>& weights =
+        uRec.quadrature().faceQuadWeights();
+
+    const scalarField mu(mechanical().shearModulus()().primitiveField());
+    const vectorField& centres = mesh().C();
+    const vectorField& faceCentres = mesh().faceCentres();
+    const vectorField& faceAreas = mesh().faceAreas();
+
+    forAll(D().boundaryField(), patchI)
+    {
+        if
+        (
+            !isA<solidTractionFvPatchVectorField>
+            (
+                D().boundaryField()[patchI]
+            )
+        )
+        {
+            continue;
+        }
+
+        const solidTractionFvPatchVectorField& tracPatch =
+            refCast<const solidTractionFvPatchVectorField>
+            (
+                D().boundaryField()[patchI]
+            );
+
+        // Total traction (including any pressure) at the quadrature points
+        autoPtr<CompactListList<vector>> tQuad =
+            tracPatch.evaluateQuadrature();
+        const CompactListList<vector>& tValues = tQuad();
+
+        const labelUList& faceCells = mesh().boundary()[patchI].faceCells();
+        const label start = mesh().boundaryMesh()[patchI].start();
+
+        forAll(faceCells, patchFaceI)
+        {
+            const label faceI = start + patchFaceI;
+            const label cellP = faceCells[patchFaceI];
+            const vector n = faceAreas[faceI]/mag(faceAreas[faceI]);
+
+            // Centroid distance of the mirrored neighbour
+            const scalar df = 2.0*mag((faceCentres[faceI] - centres[cellP]) & n);
+
+            forAll(points[faceI], qI)
+            {
+                const point& x = points[faceI][qI];
+
+                const scalar pP =
+                    pRec.polynomialValue
+                    (
+                        pCellAverages,
+                        compactPressureCoefficients_,
+                        cellP,
+                        x
+                    );
+
+                // OpenFOAM convention (grad D)_ij = d_i D_j
+                const tensor gradU =
+                    uRec.polynomialGradient(compactCoefficients_, cellP, x);
+                const symmTensor epsilon = symm(gradU);
+
+                const scalar bracket =
+                    pP
+                  - 2.0*mu[cellP]*(n & dev(epsilon) & n)
+                  + (n & tValues[patchFaceI][qI]);
+
+                const compactVariationalReconstruction::basisList phi =
+                    pRec.basisValues(cellP, x);
+
+                const scalar scale =
+                    pressureTractionBoundary_*weights[faceI][qI]*df*bracket;
+
+                forAll(result, coeffI)
+                {
+                    result[coeffI][cellP] += scale*phi[coeffI];
+                }
+            }
+        }
+    }
+}
 
 
 void linGeomTotalDispSolid::setReconstructedPressureBoundaryValues
@@ -1518,6 +1635,13 @@ linGeomTotalDispSolid::linGeomTotalDispSolid
             "pressureProjectionDefect", 0.0
         )
     ),
+    pressureTractionBoundary_
+    (
+        solidModelDict().lookupOrDefault<scalar>
+        (
+            "pressureTractionBoundary", 0.0
+        )
+    ),
     projectionDefectPtr_(),
 #ifdef USE_PETSC
     compactPreconditionerPtr_(),
@@ -2358,6 +2482,15 @@ label linGeomTotalDispSolid::formResidual
                     compactPressureCoefficients_,
                     pressureReconstructionResidual
                 );
+
+                if (pressureTractionBoundary_ > 0)
+                {
+                    addPressureTractionBoundaryTerm
+                    (
+                        p.primitiveField(),
+                        pressureReconstructionResidual
+                    );
+                }
 
                 forAll(pressureReconstructionResidual, coeffI)
                 {
