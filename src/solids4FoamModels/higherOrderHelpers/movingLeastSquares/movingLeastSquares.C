@@ -280,7 +280,9 @@ void movingLeastSquares::makeStencils() const
             mesh_,
             haloDepthScale_,
             faceNn,
-            cellNn
+            cellNn,
+            polynomialOrder_,
+            stencilConditionLimit_
         )
     );
 }
@@ -1176,6 +1178,10 @@ movingLeastSquares::movingLeastSquares
     calcConditionNumber_
     (
         dict.lookupOrDefault<Switch>("calcConditionNumber", false)
+    ),
+    stencilConditionLimit_
+    (
+        dict.lookupOrDefault<scalar>("stencilConditionLimit", 0)
     ),
     cellInterpCoeffsPtr_(),
     cellGradCoeffsPtr_(),

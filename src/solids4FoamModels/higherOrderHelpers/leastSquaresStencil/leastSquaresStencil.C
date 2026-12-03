@@ -27,6 +27,7 @@ License
 #include "processorPolyPatch.H"
 #include "volFields.H"
 #include "Tuple2.H"
+#include <Eigen/Dense>
 
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -38,6 +39,95 @@ defineTypeNameAndDebug(leastSquaresStencil, 0);
 
 
 // * * * * * * * * * * * * * Private Member Functions * * * * * * * * * * * * //
+
+scalar leastSquaresStencil::vandermondeCondition
+(
+    const point& x0,
+    const labelUList& localCells,
+    const label nCells,
+    const bool withSelf
+) const
+{
+#ifdef FOAMEXTEND
+    const vectorField& C = mesh_.C().internalField();
+#else
+    const vectorField& C = mesh_.C().primitiveField();
+#endif
+    const bool twoD = mesh_.nGeometricD() == 2;
+    const label k = polynomialOrder_;
+
+    // Taylor exponents of total degree <= k (z omitted in 2-D)
+    DynamicList<FixedList<label, 3>> exps;
+    for (label d = 0; d <= k; ++d)
+    {
+        for (label a = d; a >= 0; --a)
+        {
+            if (twoD)
+            {
+                FixedList<label, 3> e(0);
+                e[0] = a;
+                e[1] = d - a;
+                exps.append(e);
+            }
+            else
+            {
+                for (label b = d - a; b >= 0; --b)
+                {
+                    FixedList<label, 3> e(0);
+                    e[0] = a;
+                    e[1] = b;
+                    e[2] = d - a - b;
+                    exps.append(e);
+                }
+            }
+        }
+    }
+
+    const label nRows = nCells + (withSelf ? 1 : 0);
+    const label nCols = exps.size();
+
+    if (nRows < nCols)
+    {
+        return GREAT;
+    }
+
+    scalar maxDist = 0;
+    for (label i = 0; i < nCells; ++i)
+    {
+        maxDist = max(maxDist, mag(C[localCells[i]] - x0));
+    }
+    const scalar h = max(2.0*maxDist, VSMALL);
+
+    List<scalar> fact(k + 1, 1.0);
+    for (label n = 1; n <= k; ++n)
+    {
+        fact[n] = fact[n - 1]*n;
+    }
+
+    Eigen::MatrixXd V = Eigen::MatrixXd::Zero(nRows, nCols);
+    for (label i = 0; i < nCells; ++i)
+    {
+        const vector dx = (C[localCells[i]] - x0)/h;
+        for (label p = 0; p < nCols; ++p)
+        {
+            const FixedList<label, 3>& e = exps[p];
+            V(i, p) =
+                pow(dx.x(), e[0])*pow(dx.y(), e[1])
+               *(twoD ? 1.0 : pow(dx.z(), e[2]))
+               /(fact[e[0]]*fact[e[1]]*fact[e[2]]);
+        }
+    }
+    if (withSelf)
+    {
+        V(nCells, 0) = 1.0;
+    }
+
+    Eigen::JacobiSVD<Eigen::MatrixXd> svd(V);
+    const Eigen::VectorXd s = svd.singularValues();
+
+    return s(0)/(s(s.size() - 1) + VSMALL);
+}
+
 
 List<scalar> leastSquaresStencil::calcFirstHaloDepth() const
 {
@@ -781,6 +871,99 @@ labelList leastSquaresStencil::buildFacesStencil
             ++nPick;
         }
 
+        // Opt-in: enlarge a geometrically degenerate stencil (scaled point
+        // Vandermonde condition number above conditionLimit_) with the next
+        // nearest candidates, ties included; grow the candidate pool by one
+        // face-graph layer when it is exhausted
+        if (conditionLimit_ > 0)
+        {
+            bool expanded = false;
+            labelList byDist(localDist.size());
+            forAll(localDist, i)
+            {
+                byDist[i] = localDist[i].first();
+            }
+
+            while
+            (
+                vandermondeCondition(faceCentre, byDist, nPick, false)
+              > conditionLimit_
+            )
+            {
+                if (nPick >= localDist.size())
+                {
+                    if (currentLayer.empty())
+                    {
+                        WarningInFunction
+                            << "Face " << faceI << ": stencil condition "
+                            << "limit not reached with all mesh cells"
+                            << endl;
+                        break;
+                    }
+
+                    nextLayer.clear();
+                    forAllConstIter(labelHashSet, currentLayer, it)
+                    {
+                        const labelList& nbrs = cellCells[it.key()];
+                        forAll(nbrs, i)
+                        {
+                            if (localCandidates.insert(nbrs[i]))
+                            {
+                                nextLayer.insert(nbrs[i]);
+                            }
+                        }
+                    }
+                    currentLayer.transfer(nextLayer);
+
+                    localDist.setSize(localCandidates.size());
+                    label k = 0;
+                    forAllConstIter(labelHashSet, localCandidates, it)
+                    {
+                        localDist[k++] = Tuple2<label, scalar>
+                        (
+                            it.key(),
+                            magSqr(C[it.key()] - faceCentre)
+                        );
+                    }
+                    Foam::sort
+                    (
+                        localDist,
+                        []
+                        (
+                            const Tuple2<label, scalar>& A,
+                            const Tuple2<label, scalar>& B
+                        )
+                        {
+                            return A.second() < B.second();
+                        }
+                    );
+                    byDist.setSize(localDist.size());
+                    forAll(localDist, i)
+                    {
+                        byDist[i] = localDist[i].first();
+                    }
+                    continue;
+                }
+
+                const scalar cutN = localDist[nPick].second()*(1.0 + relTol);
+                ++nPick;
+                while
+                (
+                    nPick < localDist.size()
+                 && localDist[nPick].second() <= cutN
+                )
+                {
+                    ++nPick;
+                }
+                expanded = true;
+            }
+
+            if (expanded)
+            {
+                ++nFacesExpanded_;
+            }
+        }
+
         labelList stencil(nPick);
         for (label i = 0; i < nPick; ++i)
         {
@@ -1256,6 +1439,106 @@ void leastSquaresStencil::calcCellsStencil(const scalar relTol) const
             ++nPick;
         }
 
+        // Opt-in: enlarge a geometrically degenerate cell stencil (the cell
+        // itself counted as an observation) with the next nearest
+        // candidates, ties included; when the candidates from the face
+        // stencils are exhausted, add one face-graph layer (serial only)
+        if (conditionLimit_ > 0)
+        {
+            bool expanded = false;
+            const labelListList& cellCells = mesh_.cellCells();
+            labelList byDist(dist.size());
+            forAll(dist, i)
+            {
+                byDist[i] = globalCells_.toLocal(dist[i].first());
+            }
+
+            while
+            (
+                vandermondeCondition(cellCentre, byDist, nPick, true)
+              > conditionLimit_
+            )
+            {
+                if (nPick >= dist.size())
+                {
+                    labelHashSet grown(candidates);
+                    forAllConstIter(labelHashSet, candidates, it)
+                    {
+                        const labelList& nbrs =
+                            cellCells[globalCells_.toLocal(it.key())];
+                        forAll(nbrs, i)
+                        {
+                            grown.insert(globalCells_.toGlobal(nbrs[i]));
+                        }
+                    }
+                    const labelList& own = cellCells[cellI];
+                    forAll(own, i)
+                    {
+                        grown.insert(globalCells_.toGlobal(own[i]));
+                    }
+                    grown.erase(globalCellID);
+
+                    if (grown.size() == candidates.size())
+                    {
+                        WarningInFunction
+                            << "Cell " << cellI << ": stencil condition "
+                            << "limit not reached with all mesh cells"
+                            << endl;
+                        break;
+                    }
+                    candidates.transfer(grown);
+
+                    dist.clear();
+                    forAllConstIter(labelHashSet, candidates, it)
+                    {
+                        dist.append
+                        (
+                            Tuple2<label, scalar>
+                            (
+                                it.key(),
+                                magSqr
+                                (
+                                    C[globalCells_.toLocal(it.key())]
+                                  - cellCentre
+                                )
+                            )
+                        );
+                    }
+                    Foam::sort
+                    (
+                        dist,
+                        []
+                        (
+                            const Tuple2<label, scalar>& A,
+                            const Tuple2<label, scalar>& B
+                        )
+                        {
+                            return A.second() < B.second();
+                        }
+                    );
+                    byDist.setSize(dist.size());
+                    forAll(dist, i)
+                    {
+                        byDist[i] = globalCells_.toLocal(dist[i].first());
+                    }
+                    continue;
+                }
+
+                const scalar cutN = dist[nPick].second()*(1.0 + relTol);
+                ++nPick;
+                while (nPick < dist.size() && dist[nPick].second() <= cutN)
+                {
+                    ++nPick;
+                }
+                expanded = true;
+            }
+
+            if (expanded)
+            {
+                ++nCellsExpanded_;
+            }
+        }
+
         labelList st(nPick);
         for (label i = 0; i < nPick; ++i)
         {
@@ -1286,6 +1569,15 @@ void leastSquaresStencil::calcCellsStencil(const scalar relTol) const
             dst[j] = src[j];
         }
     }
+
+    if (conditionLimit_ > 0)
+    {
+        Info<< "leastSquaresStencil: stencilConditionLimit " << conditionLimit_
+            << " (order " << polynomialOrder_ << "): enlarged "
+            << nFacesExpanded_ << " face and " << nCellsExpanded_
+            << " cell stencils; cell stencil size " << min(sizes) << " to "
+            << max(sizes) << endl;
+    }
 }
 
 
@@ -1297,7 +1589,9 @@ leastSquaresStencil::leastSquaresStencil
     const fvMesh& mesh,
     const scalar haloDepthScale,
     const label N,
-    const label Nc
+    const label Nc,
+    const label polynomialOrder,
+    const scalar conditionLimit
 )
 :
     mesh_(mesh),
@@ -1305,6 +1599,10 @@ leastSquaresStencil::leastSquaresStencil
     haloDepthScale_(haloDepthScale),
     N_(N),
     Nc_(Nc),
+    polynomialOrder_(polynomialOrder),
+    conditionLimit_(conditionLimit),
+    nFacesExpanded_(0),
+    nCellsExpanded_(0),
     procCellsPtr_(),
     facesStencilPtr_(),
     cellsStencilPtr_(),
@@ -1313,6 +1611,22 @@ leastSquaresStencil::leastSquaresStencil
     remoteCentresMapPtr_(),
     remoteCellLocationPtr_()
 {
+    if (conditionLimit_ > 0)
+    {
+        if (Pstream::parRun())
+        {
+            FatalErrorInFunction
+                << "stencilConditionLimit is implemented for serial runs only"
+                << exit(FatalError);
+        }
+
+        if (polynomialOrder_ < 1)
+        {
+            FatalErrorInFunction
+                << "stencilConditionLimit needs a polynomial order >= 1"
+                << exit(FatalError);
+        }
+    }
 }
 
 

@@ -94,6 +94,22 @@ class leastSquaresStencil
          //- Stencil size for cells
         const label Nc_;
 
+        //- Polynomial order used by the opt-in stencil condition check
+        //  (0: no check)
+        const label polynomialOrder_;
+
+        //- Opt-in limit on the condition number of the scaled point
+        //  Vandermonde matrix of a stencil (<= 0: no check). A face or cell
+        //  stencil whose matrix exceeds the limit takes the next-nearest
+        //  candidates (ties included), and the candidate pool grows by
+        //  face-graph layers if needed, until the limit is met. Stencils
+        //  that already meet it are unchanged. Serial runs only.
+        const scalar conditionLimit_;
+
+        //- Number of face / cell stencils enlarged by the condition check
+        mutable label nFacesExpanded_;
+        mutable label nCellsExpanded_;
+
         //- Marked cells at processor boundary
         mutable autoPtr<boolList> procCellsPtr_;
 
@@ -184,6 +200,18 @@ class leastSquaresStencil
         //- Calculate cells stencil
         void calcCellsStencil(const scalar relTol = 1e-8) const;
 
+        //- Condition number of the scaled point Vandermonde matrix of the
+        //  degree-polynomialOrder_ Taylor basis (dx/h)^a (dy/h)^b .../(a!b!...)
+        //  at the centres of the first nCells local cells, about x0;
+        //  h = 2 max|dx|. withSelf adds the expansion point itself.
+        scalar vandermondeCondition
+        (
+            const point& x0,
+            const labelUList& localCells,
+            const label nCells,
+            const bool withSelf
+        ) const;
+
 public:
 
     TypeName("leastSquaresStencil");
@@ -194,7 +222,9 @@ public:
         const fvMesh& mesh,
         const scalar haloDepthScale,
         const label N,
-        const label Nc
+        const label Nc,
+        const label polynomialOrder = 0,
+        const scalar conditionLimit = 0
     );
 
     // Destructor

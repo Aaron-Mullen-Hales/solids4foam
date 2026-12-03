@@ -120,6 +120,9 @@ private:
         //  Very expensive but useful, use only for debugging purposes
         const Switch calcConditionNumber_;
 
+        //- Opt-in stencil condition limit (leastSquaresStencil); 0: off
+        const scalar stencilConditionLimit_;
+
         //- Cell centre interpolation coefficients
         mutable autoPtr<CompactListList<scalar>>  cellInterpCoeffsPtr_;
 

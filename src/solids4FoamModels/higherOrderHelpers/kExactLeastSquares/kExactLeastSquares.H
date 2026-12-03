@@ -115,6 +115,9 @@ class kExactLeastSquares
         //  Very expensive but useful, use only for debugging purposes
         const Switch calcConditionNumber_;
 
+        //- Opt-in stencil condition limit (leastSquaresStencil); 0: off
+        const scalar stencilConditionLimit_;
+
         //- Cell centre gradient coefficients
         mutable autoPtr<CompactListList<vector>> cellGradCoeffsPtr_;
 

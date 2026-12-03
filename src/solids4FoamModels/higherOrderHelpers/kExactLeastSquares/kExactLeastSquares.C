@@ -1619,7 +1619,9 @@ void kExactLeastSquares::makeStencils() const
             mesh_,
             haloDepthScale_,
             faceNn,
-            cellNn
+            cellNn,
+            polynomialOrder_,
+            stencilConditionLimit_
         )
     );
 }
@@ -2190,6 +2192,10 @@ kExactLeastSquares::kExactLeastSquares
     calcConditionNumber_
     (
         dict.lookupOrDefault<Switch>("calcConditionNumber", false)
+    ),
+    stencilConditionLimit_
+    (
+        dict.lookupOrDefault<scalar>("stencilConditionLimit", 0)
     ),
     cellGradCoeffsPtr_(),
     cellSecondGradCoeffsPtr_(),
