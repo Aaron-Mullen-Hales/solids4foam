@@ -80,19 +80,61 @@ used gamma*w = 0 with a pre-shifted file, so they were not affected.
 ## Reproduce (Land Problem 3)
 
 ```
-# PETSc options (pressure split preconditioned by ILU(1), RCM ordering):
+# PETSc options for the pressure split (choose one; Sp is the same matrix in all three):
 #   -pc_fieldsplit_schur_precondition user
-#   -fieldsplit_1_pc_type ilu -fieldsplit_1_pc_factor_levels 1
-#   -fieldsplit_1_pc_factor_mat_ordering_type rcm
-# (in parallel: -fieldsplit_1_pc_type bjacobi -fieldsplit_1_sub_pc_type ilu
-#  -fieldsplit_1_sub_pc_factor_levels 1 -fieldsplit_1_sub_pc_factor_mat_ordering_type rcm)
+#   ILU(3), RCM ordering (recommended in serial; stable on Land meshes 1 and 2):
+#     -fieldsplit_1_pc_type ilu -fieldsplit_1_pc_factor_levels 3
+#     -fieldsplit_1_pc_factor_mat_ordering_type rcm
+#   or exact sparse LU:  -fieldsplit_1_pc_type lu -fieldsplit_1_pc_factor_mat_solver_type mumps
+#   (ILU(1)/RCM, used in phase 4, is stable on mesh 1 but its frozen factor is unstable on mesh 2; see below)
+# In parallel, use overlapping restricted additive Schwarz, not block Jacobi. Block Jacobi drops the radius-3
+# coupling of Sp across ranks (+50 % iterations at np 2-4 on mesh 1). ASM with overlap 1 and sub-ILU(1) recovered
+# the serial counts on mesh 1 (2 load steps). The sub-ILU(3) variant below is untested in parallel:
+#   -fieldsplit_1_pc_type asm -fieldsplit_1_pc_asm_overlap 1
+#   -fieldsplit_1_sub_pc_type ilu -fieldsplit_1_sub_pc_factor_levels 3
+#   -fieldsplit_1_sub_pc_factor_mat_ordering_type rcm
 S4F_SCHUR_JPP_ASSEMBLE=1 S4F_KSP_TRUE_ACCEPT=unprec solids4Foam > log.solids4Foam
 grep "S4F_SchurJpp\|S4F_TrueUnprec" log.solids4Foam
 ```
 
-Land mesh 1, 100 load steps, phase 4 (file-backed CAND-J, matched true residual 1e-3):
+`S4F_KSP_TRUE_ACCEPT=unprec` (from the phase-3 branch) only makes the stopping test use the true residual, so
+that preconditioners are compared at the same accuracy. It is not needed in production use.
 
-| | its/solve | wall − check |
-|---|---|---|
-| production (a11 Schur preconditioner) | 97.0 | 1.00 |
-| C_J − 0.1W, ILU(1) | 44.4 | 0.475 |
+## Results (Land Problem 3, 100 load steps, matched true residual 1e-3, serial)
+
+Mesh 1 (3,240 cells; phase 5, paired repeats, quiet machine):
+
+| pressure model | its/solve | raw wall (s) | ratio to production (raw wall) |
+|---|---|---|---|
+| production (a11) | 97.0 | 262 | 1 |
+| C_J − 0.1W from file (phase 4), ILU(1)/RCM | 44.4 | 119 | 0.456 |
+| C_J − 0.1W assembled, ILU(1)/RCM | 44.4 | 120 | 0.457 |
+
+Mesh 2 (25,920 cells; one run each):
+
+| pressure model | its/solve | raw wall (s) | ratio to production (raw wall) |
+|---|---|---|---|
+| production (a11) | 170.2 | 4378 | 1 |
+| assembled, ILU(3)/RCM | 54.1 | 1532 | 0.350 |
+| assembled, MUMPS LU | 53.7 | 1454 | 0.332 |
+| assembled, ILU(1)/RCM | 557.5 | invalid (host slept) | CPU time 3.05 |
+
+- The machine was shared. The production reference is the faster of two repeats; both overlapped with other users'
+  single-core jobs. Against the slower repeat (4536 s), the ratios are 0.338 and 0.321.
+- ILU(3) and LU were chosen after the ILU(1) failure was diagnosed.
+- Native PETSc stopping rule (no `S4F_KSP_TRUE_ACCEPT`), mesh 2: production 2512 s (633 Newton steps), ILU(3)/RCM
+  867 s (379 Newton steps), ratio 0.345.
+- Assembled and production solutions agree to 1e-11 (relative displacement and pressure).
+- The Schur model holds on mesh 2: with a stable pressure solve, the counts stay at the mesh-1 level.
+- The frozen ILU(1)/RCM factor of Sp is unstable on mesh 2 (pivot sign flips; condition estimate 3.6e4). ILU level
+  stability is not monotone in the level: ILU(2)/RCM is far worse. Check the factor before relying on a given ILU
+  level on a new mesh.
+- Full data and the derivation are in the study's `reports/phase5/`.
+
+## Notes
+
+- The header comment in `s4fSchurJpp.H` still says that only `S4F_SCHUR_JPP_GAMMAW` registers the hook.
+  `S4F_SCHUR_JPP_ASSEMBLE=1` also registers it (see `s4fSchurJpp.C`). The header was left unchanged so that the
+  committed source matches the benchmarked binary byte for byte.
+- Not yet measured: wall time in parallel, mesh 2 in parallel, mesh 3, and models other than
+  `nonLinearGeometryTotalLagrangianTotalDisplacement`. Updated-Lagrangian and moving-mesh models are refused.
