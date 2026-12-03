@@ -282,7 +282,8 @@ void movingLeastSquares::makeStencils() const
             faceNn,
             cellNn,
             polynomialOrder_,
-            stencilConditionLimit_
+            stencilConditionLimit_,
+            stencilConditionWeighted_ ? &weightFunctionCoeffs_ : nullptr
         )
     );
 }
@@ -1182,6 +1183,10 @@ movingLeastSquares::movingLeastSquares
     stencilConditionLimit_
     (
         dict.lookupOrDefault<scalar>("stencilConditionLimit", 0)
+    ),
+    stencilConditionWeighted_
+    (
+        dict.lookupOrDefault<Switch>("stencilConditionWeighted", false)
     ),
     cellInterpCoeffsPtr_(),
     cellGradCoeffsPtr_(),

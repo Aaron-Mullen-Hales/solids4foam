@@ -123,6 +123,10 @@ private:
         //- Opt-in stencil condition limit (leastSquaresStencil); 0: off
         const scalar stencilConditionLimit_;
 
+        //- Opt-in: apply stencilConditionLimit to the weighted matrix
+        //  (weightFunctionCoeffs) instead of the unweighted one
+        const Switch stencilConditionWeighted_;
+
         //- Cell centre interpolation coefficients
         mutable autoPtr<CompactListList<scalar>>  cellInterpCoeffsPtr_;
 

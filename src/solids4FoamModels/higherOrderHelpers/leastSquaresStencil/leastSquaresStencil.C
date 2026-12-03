@@ -117,6 +117,18 @@ scalar leastSquaresStencil::vandermondeCondition
                /(fact[e[0]]*fact[e[1]]*fact[e[2]]);
         }
     }
+    if (conditionWeightPtr_.valid())
+    {
+        for (label i = 0; i < nCells; ++i)
+        {
+            const scalar w = conditionWeightPtr_().weight
+            (
+                mag(C[localCells[i]] - x0), maxDist
+            );
+            V.row(i) *= Foam::sqrt(max(w, 0.0));
+        }
+    }
+
     if (withSelf)
     {
         V(nCells, 0) = 1.0;
@@ -1573,6 +1585,7 @@ void leastSquaresStencil::calcCellsStencil(const scalar relTol) const
     if (conditionLimit_ > 0)
     {
         Info<< "leastSquaresStencil: stencilConditionLimit " << conditionLimit_
+            << (conditionWeightPtr_.valid() ? " (weighted)" : " (unweighted)")
             << " (order " << polynomialOrder_ << "): enlarged "
             << nFacesExpanded_ << " face and " << nCellsExpanded_
             << " cell stencils; cell stencil size " << min(sizes) << " to "
@@ -1591,7 +1604,8 @@ leastSquaresStencil::leastSquaresStencil
     const label N,
     const label Nc,
     const label polynomialOrder,
-    const scalar conditionLimit
+    const scalar conditionLimit,
+    const dictionary* conditionWeightDict
 )
 :
     mesh_(mesh),
@@ -1601,6 +1615,10 @@ leastSquaresStencil::leastSquaresStencil
     Nc_(Nc),
     polynomialOrder_(polynomialOrder),
     conditionLimit_(conditionLimit),
+    conditionWeightPtr_
+    (
+        conditionWeightDict ? new weightFunction(*conditionWeightDict) : nullptr
+    ),
     nFacesExpanded_(0),
     nCellsExpanded_(0),
     procCellsPtr_(),

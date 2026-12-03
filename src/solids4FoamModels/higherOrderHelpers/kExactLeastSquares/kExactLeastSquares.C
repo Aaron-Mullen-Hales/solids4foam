@@ -1621,7 +1621,8 @@ void kExactLeastSquares::makeStencils() const
             faceNn,
             cellNn,
             polynomialOrder_,
-            stencilConditionLimit_
+            stencilConditionLimit_,
+            stencilConditionWeighted_ ? &weightFunctionCoeffs_ : nullptr
         )
     );
 }
@@ -2196,6 +2197,10 @@ kExactLeastSquares::kExactLeastSquares
     stencilConditionLimit_
     (
         dict.lookupOrDefault<scalar>("stencilConditionLimit", 0)
+    ),
+    stencilConditionWeighted_
+    (
+        dict.lookupOrDefault<Switch>("stencilConditionWeighted", false)
     ),
     cellGradCoeffsPtr_(),
     cellSecondGradCoeffsPtr_(),

@@ -58,6 +58,8 @@ Author
 #include "tmp.H"
 #include "globalIndex.H"
 #include "treeBoundBox.H"
+#include "autoPtr.H"
+#include "weightFunction.H"
 #include "CompactListList.H"
 #include "boolList.H"
 #include "compatibilityFunctions.H"
@@ -105,6 +107,11 @@ class leastSquaresStencil
         //  face-graph layers if needed, until the limit is met. Stencils
         //  that already meet it are unchanged. Serial runs only.
         const scalar conditionLimit_;
+
+        //- Opt-in: evaluate the condition check on the weighted matrix
+        //  sqrt(W) V with the reconstruction's weight function (null:
+        //  unweighted)
+        autoPtr<weightFunction> conditionWeightPtr_;
 
         //- Number of face / cell stencils enlarged by the condition check
         mutable label nFacesExpanded_;
@@ -203,7 +210,9 @@ class leastSquaresStencil
         //- Condition number of the scaled point Vandermonde matrix of the
         //  degree-polynomialOrder_ Taylor basis (dx/h)^a (dy/h)^b .../(a!b!...)
         //  at the centres of the first nCells local cells, about x0;
-        //  h = 2 max|dx|. withSelf adds the expansion point itself.
+        //  h = 2 max|dx|. withSelf adds the expansion point itself (unit
+        //  weight). With conditionWeightPtr_ set, row i is scaled by
+        //  sqrt(w(|dx_i|, max|dx|)).
         scalar vandermondeCondition
         (
             const point& x0,
@@ -224,7 +233,8 @@ public:
         const label N,
         const label Nc,
         const label polynomialOrder = 0,
-        const scalar conditionLimit = 0
+        const scalar conditionLimit = 0,
+        const dictionary* conditionWeightDict = nullptr
     );
 
     // Destructor
