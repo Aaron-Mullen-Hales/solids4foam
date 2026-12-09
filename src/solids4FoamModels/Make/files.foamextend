@@ -242,6 +242,7 @@ numerics/dynamicFvMesh/newDynamicBodyFvMesh/newDynamicBodyFvMesh.C
 numerics/dynamicFvMesh/newSubsetMotionSolverFvMesh/newSubsetMotionSolverFvMesh.C
 numerics/foamPetscSnesHelper/foamPetscSnesHelper.C
 numerics/compactMixedPreconditioner/compactMixedPreconditioner.C
+numerics/mixedPressureEquation/mixedPressureEquation.C
 numerics/foamPetscSnesHelper/foamPetscSnesHelperEnums.C
 numerics/foamPetscSnesHelper/petscUtils.C
 numerics/foamPetscSnesHelper/petscErrorHandling.C
@@ -345,6 +346,7 @@ higherOrderHelpers/leastSquaresReconstruction/leastSquaresReconstruction.C
 higherOrderHelpers/movingLeastSquares/movingLeastSquares.C
 higherOrderHelpers/kExactLeastSquares/kExactLeastSquares.C
 higherOrderHelpers/compactVariationalReconstruction/compactVariationalReconstruction.C
+higherOrderHelpers/compactVariationalReconstruction/compactVariationalState.C
 higherOrderHelpers/hofv/hofvm.C
 higherOrderHelpers/hofv/hofvc.C
 

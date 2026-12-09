@@ -11,6 +11,22 @@ Class
     Foam::compactVariationalReconstruction
 
 Description
+    In words: every cell carries a polynomial of degree p whose cell average
+    is the cell unknown (D or p) and whose remaining coefficients are extra
+    unknowns. Instead of fitting the polynomial to the neighbouring cell
+    values (as moving least squares and k-exact least squares do), the
+    coefficients are chosen to make the polynomials of neighbouring cells
+    join as smoothly as possible: they minimise a functional that sums, over
+    every face, the squared jumps in value and normal derivatives between
+    the two cell polynomials. Its stationarity conditions ("reconstruction
+    residual", one row per coefficient) are solved together with the
+    momentum and pressure equations. Each cell therefore only talks to its
+    face neighbours, which is what "compact" refers to.
+
+    This class holds the basis, the quadrature and the functional; it does
+    not own the coefficients. They are owned by compactVariationalState,
+    which also places them in the PETSc vector of the solid model.
+
     Proof-of-concept two-dimensional variational reconstruction of degree
     p=2 or p=3 following Wang et al., JCP 337 (2017), 1-26. The non-constant
     coefficient fields are algebraic state supplied by the caller; they are
