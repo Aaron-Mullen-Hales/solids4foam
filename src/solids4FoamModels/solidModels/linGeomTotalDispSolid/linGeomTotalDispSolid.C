@@ -1129,6 +1129,8 @@ label linGeomTotalDispSolid::formResidual
     // stabilisation is set to zero on traction boundaries
     // The compact variational scheme has no momentum stabilisation: its
     // functional already penalises jumps between neighbouring polynomials
+    // which I suppose could be interpreted as having stabilisation but
+    // it is used in a different place/incorporated differently
     if (!compactStatePtr_.valid())
     {
         momentumStabilisation().updateVector(D, &gradD());
