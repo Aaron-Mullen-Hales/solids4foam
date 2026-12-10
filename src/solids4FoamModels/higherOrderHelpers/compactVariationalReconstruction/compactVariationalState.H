@@ -49,6 +49,25 @@ Description
       Jacobian used to build the preconditioner;
     - optionally owns the compactMixedPreconditioner.
 
+    Two ways to solve for the coefficients (compactCoefficientSolve):
+
+    - coupled (default, "Compact 1"): a and b are unknowns of the outer
+      Newton system as described above.
+    - eliminated ("Compact 2"): the outer Newton system keeps only D (and
+      p), like moving least squares. Every time the residual is evaluated
+      (including the perturbed evaluations of the matrix-free Jacobian and
+      line-search trials) a and b are solved for the current cell
+      averages, so the stationarity rows hold exactly and the physical
+      rows are those of the coupled formulation at the same D and p. The
+      rows are affine in the coefficients with fixed matrices, so each
+      matrix is factorised once (compactCoefficientSolver) and every
+      evaluation costs a few triangular solves:
+          a = -A_a^-1 R_a(D, a = 0)                  displacement
+          b = -A_b^-1 R_b(p, b = 0, a)                pressure
+      The pressure rows depend on a only through the traction-boundary term
+      (pressureTractionBoundary), which is why a is solved first. That term
+      also adds beta w d_f phi phi^T to A_b on traction patches.
+
     Row scaling: all compact rows are divided by the force scale
     F_ref = E_ref*U_ref, with E_ref the mean implicit stiffness and U_ref a
     user length scale (compactVariationalURef, default 1). The
@@ -57,6 +76,11 @@ Description
     linear solves, not the converged solution.
 
     Dictionary entries (solidModel coefficients):
+        compactCoefficientSolve     coupled | eliminated (default coupled)
+        writeCompactCoefficients    write the coefficient fields DCoeff<k>
+                                    and pCoeff<k> (default false); fields
+                                    present at the start time are read as
+                                    the initial coefficients
         compactVariationalURef      U_ref (default 1)
         reportCompactResidualNorms  print the block residual norms (false)
         pressureTractionBoundary    beta of the traction-boundary term of the
@@ -79,6 +103,8 @@ SourceFiles
 #include "solidModel.H"
 #include "compactVariationalReconstruction.H"
 #include "foamPetscSnesHelper.H"
+#include "compactCoefficientSolver.H"
+#include "volFields.H"
 #ifdef USE_PETSC
     #include "compactMixedPreconditioner.H"
 #endif
@@ -133,6 +159,21 @@ class compactVariationalState
         //- Print the momentum and reconstruction residual norms
         const Switch reportResidualNorms_;
 
+        //- Coefficients eliminated from the outer system (Compact 2)
+        const bool eliminate_;
+
+        //- Coefficient solvers of the eliminated formulation
+        autoPtr<compactCoefficientSolver> displacementSolverPtr_;
+        autoPtr<compactCoefficientSolver> pressureSolverPtr_;
+
+        //- Write the coefficient fields
+        const Switch writeCoefficients_;
+
+        //- Registered copies of a and b, written with the other fields
+        //  (writeCompactCoefficients only)
+        PtrList<volVectorField> displacementCoeffFields_;
+        PtrList<volScalarField> pressureCoeffFields_;
+
         //- Number of PETSc unknowns per cell
         const label blockSize_;
 
@@ -152,8 +193,28 @@ class compactVariationalState
             const bool solvePressure
         );
 
+        //- True if compactCoefficientSolve is eliminated
+        static bool selectElimination(const solidModel& solid);
+
         //- Number of unknowns per cell for the layout above
         label calcBlockSize() const;
+
+        //- Read coefficient fields present at the start time and, with
+        //  writeCompactCoefficients, register the fields that are written
+        void readOrRegisterCoefficientFields();
+
+        //- Copy a and b into the registered output fields
+        void updateCoefficientFields();
+
+        //- Assemble and factorise the coefficient matrices, and check them
+        //  against the residual implementation (eliminated only)
+        void buildCoefficientSolvers();
+
+#ifdef USE_PETSC
+        //- Solve a (and b) for the cell averages of the solution vector x
+        //  (eliminated only). D must already hold the values of x
+        void solveCoefficients(const Vec x, const scalar pressureUnknownScale);
+#endif
 
         //- Print the layout and the quadrature rules in use
         void writeInfo() const;
@@ -239,6 +300,13 @@ public:
             bool compactPressure() const
             {
                 return compactPressure_;
+            }
+
+            //- True if the coefficients are eliminated from the outer
+            //  system (Compact 2)
+            bool eliminated() const
+            {
+                return eliminate_;
             }
 
             //- The displacement reconstruction
@@ -348,6 +416,12 @@ public:
             //- Exact Hessian of the displacement functional in the a block
             label insertDisplacementCoeffJacobian(Mat jac) const;
 
+
+        // Reporting
+
+            //- Print the cost and accuracy of the coefficient solves
+            //  (eliminated only)
+            void report() const;
 
         // Preconditioner
 

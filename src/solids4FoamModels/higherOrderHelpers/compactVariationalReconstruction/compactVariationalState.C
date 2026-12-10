@@ -24,6 +24,7 @@ License
 #include "emptyFvPatch.H"
 #include "solidTractionFvPatchVectorField.H"
 #include "fixedDisplacementFvPatchVectorField.H"
+#include "emptyFvPatch.H"
 #ifdef USE_PETSC
     #include "petscErrorHandling.H"
 #endif
@@ -76,8 +77,36 @@ bool Foam::compactVariationalState::selectCompactPressure
 }
 
 
+bool Foam::compactVariationalState::selectElimination(const solidModel& solid)
+{
+    const word mode
+    (
+        solid.solidModelDict().lookupOrDefault<word>
+        (
+            "compactCoefficientSolve", "coupled"
+        )
+    );
+
+    if (mode != "coupled" && mode != "eliminated")
+    {
+        FatalErrorInFunction
+            << "Unknown compactCoefficientSolve " << mode
+            << ". Valid options are coupled and eliminated"
+            << abort(FatalError);
+    }
+
+    return mode == "eliminated";
+}
+
+
 Foam::label Foam::compactVariationalState::calcBlockSize() const
 {
+    if (eliminate_)
+    {
+        // Only the cell averages remain in the outer system: [Dx Dy | p]
+        return solvePressure_ ? 3 : 2;
+    }
+
     // [Dx Dy | a1x a1y ... aKx aKy | b1 ... bKp | p]
     label size = 2*(displacementCoeffs_.size() + 1);
 
@@ -117,6 +146,15 @@ void Foam::compactVariationalState::writeInfo() const
                 break;
             }
         }
+    }
+
+    if (eliminate_)
+    {
+        Info<< "Compact variational coefficients eliminated from the outer "
+            << "system (compactCoefficientSolve eliminated): the outer cell "
+            << "block is [Dx Dy" << (solvePressure_ ? " p" : "")
+            << "] and the coefficients are solved at every residual "
+            << "evaluation" << endl;
     }
 
     Info<< "Compact variational algebraic cell block:" << nl
@@ -477,6 +515,473 @@ void Foam::compactVariationalState::addPressureTractionBoundaryTerm
 }
 
 
+void Foam::compactVariationalState::readOrRegisterCoefficientFields()
+{
+    const fvMesh& mesh = solid_.mesh();
+    bool anyRead = false;
+
+    // One field per coefficient: DCoeff1..K (vectors, the displacement
+    // coefficients a) and pCoeff1..Kp (scalars, the pressure coefficients b)
+    auto present = [&mesh](const word& name, const bool vectorField)
+    {
+        IOobject io
+        (
+            name,
+            mesh.time().timeName(),
+            mesh,
+            IOobject::MUST_READ,
+            IOobject::NO_WRITE,
+            false
+        );
+#ifdef OPENFOAM_NOT_EXTEND
+        return
+            vectorField
+          ? io.typeHeaderOk<volVectorField>(true)
+          : io.typeHeaderOk<volScalarField>(true);
+#else
+        return io.headerOk();
+#endif
+    };
+
+    auto ioObject = [&mesh](const word& name, const IOobject::readOption r)
+    {
+        return IOobject
+        (
+            name,
+            mesh.time().timeName(),
+            mesh,
+            r,
+            IOobject::NO_WRITE
+        );
+    };
+
+    forAll(displacementCoeffs_, coeffI)
+    {
+        const word name("DCoeff" + Foam::name(coeffI + 1));
+        if (present(name, true))
+        {
+            const volVectorField field(ioObject(name, IOobject::MUST_READ), mesh);
+            displacementCoeffs_[coeffI] = field.primitiveField();
+            anyRead = true;
+        }
+    }
+
+    forAll(pressureCoeffs_, coeffI)
+    {
+        const word name("pCoeff" + Foam::name(coeffI + 1));
+        if (present(name, false))
+        {
+            const volScalarField field(ioObject(name, IOobject::MUST_READ), mesh);
+            pressureCoeffs_[coeffI] = field.primitiveField();
+            anyRead = true;
+        }
+    }
+
+    if (anyRead)
+    {
+        Info<< "Compact variational coefficients read from time "
+            << mesh.time().timeName()
+            << (eliminate_ ? " (not used: they are eliminated)" : "")
+            << endl;
+    }
+
+    if (!writeCoefficients_)
+    {
+        return;
+    }
+
+    // Registered output copies, written with the other fields
+    displacementCoeffFields_.setSize(displacementCoeffs_.size());
+    forAll(displacementCoeffs_, coeffI)
+    {
+        displacementCoeffFields_.set
+        (
+            coeffI,
+            new volVectorField
+            (
+                IOobject
+                (
+                    "DCoeff" + Foam::name(coeffI + 1),
+                    mesh.time().timeName(),
+                    mesh,
+                    IOobject::NO_READ,
+                    IOobject::AUTO_WRITE
+                ),
+                mesh,
+                dimensionedVector("zero", dimLength, vector::zero),
+                "calculated"
+            )
+        );
+    }
+
+    pressureCoeffFields_.setSize(pressureCoeffs_.size());
+    forAll(pressureCoeffs_, coeffI)
+    {
+        pressureCoeffFields_.set
+        (
+            coeffI,
+            new volScalarField
+            (
+                IOobject
+                (
+                    "pCoeff" + Foam::name(coeffI + 1),
+                    mesh.time().timeName(),
+                    mesh,
+                    IOobject::NO_READ,
+                    IOobject::AUTO_WRITE
+                ),
+                mesh,
+                dimensionedScalar("zero", dimPressure, 0.0),
+                "calculated"
+            )
+        );
+    }
+
+    updateCoefficientFields();
+}
+
+
+void Foam::compactVariationalState::updateCoefficientFields()
+{
+    forAll(displacementCoeffFields_, coeffI)
+    {
+        displacementCoeffFields_[coeffI].primitiveFieldRef() =
+            displacementCoeffs_[coeffI];
+    }
+
+    forAll(pressureCoeffFields_, coeffI)
+    {
+        pressureCoeffFields_[coeffI].primitiveFieldRef() =
+            pressureCoeffs_[coeffI];
+    }
+}
+
+
+void Foam::compactVariationalState::buildCoefficientSolvers()
+{
+    const fvMesh& mesh = solid_.mesh();
+    const volVectorField& D = solid_.D();
+    const label nCells = mesh.nCells();
+
+    Info<< "Compact coefficient elimination:" << endl;
+
+    // A deterministic, non-polynomial test vector for the matrix checks
+    auto testValue = [](const label i, const scalar phase)
+    {
+        return Foam::sin(1.618*scalar(i) + phase);
+    };
+
+    // Displacement: internal faces plus the prescribed-displacement patches,
+    // exactly the terms of reconstructionResidual(D, ...)
+    {
+        boolList prescribed(mesh.boundary().size(), false);
+        forAll(prescribed, patchI)
+        {
+            prescribed[patchI] =
+                isA<fixedDisplacementFvPatchVectorField>
+                (
+                    D.boundaryField()[patchI]
+                );
+        }
+
+        displacementSolverPtr_.reset
+        (
+            new compactCoefficientSolver
+            (
+                displacementReconstruction(),
+                prescribed,
+                "displacement"
+            )
+        );
+        displacementSolverPtr_->factorise();
+
+        // Check: A c == R(c) - R(0) with the residual implementation
+        const label nCoeff = displacementCoeffs_.size();
+        List<vectorField> c(nCoeff, vectorField(nCells, vector::zero));
+        List<vectorField> zero(nCoeff, vectorField(nCells, vector::zero));
+        forAll(c, coeffI)
+        {
+            forAll(c[coeffI], cellI)
+            {
+                const label i = cellI*nCoeff + coeffI;
+                c[coeffI][cellI] =
+                    vector(testValue(i, 0.3), testValue(i, 1.1), 0);
+            }
+        }
+
+        List<vectorField> Rc, R0;
+        displacementReconstruction().reconstructionResidual(D, c, Rc);
+        displacementReconstruction().reconstructionResidual(D, zero, R0);
+
+        scalar worst = 0;
+        for (direction cmpt = 0; cmpt < 2; ++cmpt)
+        {
+            List<scalarField> cc(nCoeff), Rcc(nCoeff), R0c(nCoeff);
+            forAll(cc, coeffI)
+            {
+                cc[coeffI] = c[coeffI].component(cmpt);
+                Rcc[coeffI] = Rc[coeffI].component(cmpt);
+                R0c[coeffI] = R0[coeffI].component(cmpt);
+            }
+            worst = max(worst, displacementSolverPtr_->checkAgainst(cc, Rcc, R0c));
+        }
+
+        Info<< "    displacement matrix check: |A c - (R(c) - R(0))|"
+            << "/|R(c) - R(0)| = " << worst << endl;
+
+        if (worst > 1e-10)
+        {
+            FatalErrorInFunction
+                << "The assembled displacement coefficient matrix does not "
+                << "match the reconstruction residual (relative difference "
+                << worst << ")" << abort(FatalError);
+        }
+    }
+
+    if (!compactPressure_)
+    {
+        return;
+    }
+
+    // Pressure: internal faces only, plus the traction-boundary term, whose
+    // Hessian in b is beta w_q d_f phi phi^T at the mechanics quadrature
+    // points of traction patches (see addPressureTractionBoundaryTerm)
+    pressureSolverPtr_.reset
+    (
+        new compactCoefficientSolver
+        (
+            pressureReconstruction(),
+            boolList(mesh.boundary().size(), false),
+            "pressure"
+        )
+    );
+
+    if (pressureTractionBoundary_ > 0)
+    {
+        const compactVariationalReconstruction& pRec =
+            pressureReconstruction();
+        const CompactListList<point>& points =
+            displacementReconstruction().quadrature().faceQuadPoints();
+        const CompactListList<scalar>& weights =
+            displacementReconstruction().quadrature().faceQuadWeights();
+        const vectorField& centres = mesh.C();
+        const vectorField& faceCentres = mesh.faceCentres();
+        const vectorField& faceAreas = mesh.faceAreas();
+        label nFaces = 0;
+
+        forAll(D.boundaryField(), patchI)
+        {
+            if
+            (
+                !isA<solidTractionFvPatchVectorField>
+                (
+                    D.boundaryField()[patchI]
+                )
+            )
+            {
+                continue;
+            }
+
+            const labelUList& faceCells = mesh.boundary()[patchI].faceCells();
+            const label start = mesh.boundaryMesh()[patchI].start();
+
+            forAll(faceCells, patchFaceI)
+            {
+                const label faceI = start + patchFaceI;
+                const label cellP = faceCells[patchFaceI];
+                const vector n = faceAreas[faceI]/mag(faceAreas[faceI]);
+                const scalar df =
+                    2.0*mag((faceCentres[faceI] - centres[cellP]) & n);
+
+                forAll(points[faceI], qI)
+                {
+                    pressureSolverPtr_->addCellOuterProduct
+                    (
+                        cellP,
+                        pRec.basisValues(cellP, points[faceI][qI]),
+                        pressureTractionBoundary_*weights[faceI][qI]*df
+                    );
+                }
+                ++nFaces;
+            }
+        }
+
+        Info<< "    pressure traction-boundary term on " << nFaces
+            << " faces (beta = " << pressureTractionBoundary_
+            << "): b depends on a, so a is solved first" << endl;
+    }
+
+    pressureSolverPtr_->factorise();
+
+    // Check with the full pressure rows, traction-boundary term included.
+    // The term reads the member coefficients, so swap the test values in
+    {
+        const label nCoeff = pressureCoeffs_.size();
+        const scalarField pZero(nCells, 0.0);
+        List<scalarField> c(nCoeff, scalarField(nCells, 0.0));
+        forAll(c, coeffI)
+        {
+            forAll(c[coeffI], cellI)
+            {
+                c[coeffI][cellI] = testValue(cellI*nCoeff + coeffI, 0.7);
+            }
+        }
+
+        const List<scalarField> savedB(pressureCoeffs_);
+        const List<vectorField> savedA(displacementCoeffs_);
+        forAll(displacementCoeffs_, coeffI)
+        {
+            displacementCoeffs_[coeffI] = vector::zero;
+        }
+
+        List<scalarField> Rc, R0;
+        pressureCoeffs_ = c;
+        pressureReconstruction().reconstructionResidual(pZero, pressureCoeffs_, Rc);
+        if (pressureTractionBoundary_ > 0)
+        {
+            addPressureTractionBoundaryTerm(pZero, Rc);
+        }
+
+        forAll(pressureCoeffs_, coeffI)
+        {
+            pressureCoeffs_[coeffI] = 0.0;
+        }
+        pressureReconstruction().reconstructionResidual(pZero, pressureCoeffs_, R0);
+        if (pressureTractionBoundary_ > 0)
+        {
+            addPressureTractionBoundaryTerm(pZero, R0);
+        }
+
+        pressureCoeffs_ = savedB;
+        displacementCoeffs_ = savedA;
+
+        const scalar err = pressureSolverPtr_->checkAgainst(c, Rc, R0);
+
+        Info<< "    pressure matrix check: |A c - (R(c) - R(0))|"
+            << "/|R(c) - R(0)| = " << err << endl;
+
+        if (err > 1e-10)
+        {
+            FatalErrorInFunction
+                << "The assembled pressure coefficient matrix does not "
+                << "match the reconstruction residual (relative difference "
+                << err << ")" << abort(FatalError);
+        }
+    }
+}
+
+
+#ifdef USE_PETSC
+void Foam::compactVariationalState::solveCoefficients
+(
+    const Vec x,
+    const scalar pressureUnknownScale
+)
+{
+    const volVectorField& D = solid_.D();
+    const label nCells = solid_.mesh().nCells();
+
+    // The caller has copied the cell averages of x into D; make sure, since
+    // the coefficients must belong to exactly this state
+    {
+        vectorField Dx(D.primitiveField());
+        petsc_.ExtractFieldComponents<vector>(x, Dx, 0, makeList<label>({0, 1}));
+        if (Dx != D.primitiveField())
+        {
+            FatalErrorInFunction
+                << "D does not hold the cell averages of the solution "
+                << "vector: extract D before the coefficients"
+                << abort(FatalError);
+        }
+    }
+
+    // Displacement: R_a(a) = A_a a + R_a(0), so a = -A_a^-1 R_a(0). R_a(0)
+    // holds the cell averages and the prescribed boundary values
+    forAll(displacementCoeffs_, coeffI)
+    {
+        displacementCoeffs_[coeffI] = vector::zero;
+    }
+
+    List<vectorField> Ra0;
+    displacementReconstruction().reconstructionResidual
+    (
+        D,
+        displacementCoeffs_,
+        Ra0
+    );
+    displacementSolverPtr_->solve
+    (
+        Ra0,
+        displacementCoeffs_,
+        makeList<label>({0, 1})
+    );
+
+    if (!compactPressure_)
+    {
+        return;
+    }
+
+    // Pressure cell averages, p = scale*pHat as in mixedPressureEquation
+    scalarField p(nCells, 0.0);
+    petsc_.ExtractFieldComponents<scalar>(x, p, blockSize_ - 1);
+    if (pressureUnknownScale != 1.0)
+    {
+        p *= pressureUnknownScale;
+    }
+
+    // Pressure: R_b(b) = A_b b + R_b(0), with R_b(0) evaluated at the a
+    // just solved for (traction-boundary term)
+    forAll(pressureCoeffs_, coeffI)
+    {
+        pressureCoeffs_[coeffI] = 0.0;
+    }
+
+    List<scalarField> Rb0;
+    pressureReconstruction().reconstructionResidual(p, pressureCoeffs_, Rb0);
+    if (pressureTractionBoundary_ > 0)
+    {
+        addPressureTractionBoundaryTerm(p, Rb0);
+    }
+
+    pressureSolverPtr_->solve(Rb0, pressureCoeffs_);
+}
+#endif
+
+
+void Foam::compactVariationalState::report() const
+{
+    if (!eliminate_)
+    {
+        return;
+    }
+
+    scalar setup = 0;
+    scalar solves = 0;
+    label n = 0;
+    scalar worst = 0;
+
+    for
+    (
+        const compactCoefficientSolver* s :
+        {displacementSolverPtr_.get(), pressureSolverPtr_.get()}
+    )
+    {
+        if (s)
+        {
+            setup += s->setupSeconds();
+            solves += s->solveSeconds();
+            n += s->nSolves();
+            worst = max(worst, s->maxRelativeResidual());
+        }
+    }
+
+    Info<< "Compact coefficient elimination: setup (assembly + "
+        << "factorisation) wall time = " << setup << " s, "
+        << n << " component solves, solve wall time = " << solves
+        << " s, max relative solve residual = " << worst << endl;
+}
+
+
 // * * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * //
 
 Foam::compactVariationalState::compactVariationalState
@@ -519,6 +1024,18 @@ Foam::compactVariationalState::compactVariationalState
             "reportCompactResidualNorms", false
         )
     ),
+    eliminate_(selectElimination(solid)),
+    displacementSolverPtr_(),
+    pressureSolverPtr_(),
+    writeCoefficients_
+    (
+        solid.solidModelDict().lookupOrDefault<Switch>
+        (
+            "writeCompactCoefficients", false
+        )
+    ),
+    displacementCoeffFields_(),
+    pressureCoeffFields_(),
     blockSize_(calcBlockSize())
 #ifdef USE_PETSC
    ,preconditionerPtr_()
@@ -589,11 +1106,29 @@ Foam::compactVariationalState::compactVariationalState
         pressureCoeffs_[coeffI] = 0.0;
     }
 
+    // Coefficient fields present at the start time (written by an earlier
+    // run with writeCompactCoefficients) become the initial coefficients
+    readOrRegisterCoefficientFields();
+
     // Let generic users of the reconstruction interface (function objects,
     // e.g. the MMS error) evaluate the displacement polynomial
     displacementReconstruction().attachState(displacementCoeffs_);
 
     writeInfo();
+
+    if (eliminate_)
+    {
+        // The coefficient matrices couple neighbouring cells across every
+        // internal face; processor faces are not assembled
+        if (Pstream::parRun())
+        {
+            FatalErrorInFunction
+                << "compactCoefficientSolve eliminated is serial only"
+                << abort(FatalError);
+        }
+
+        buildCoefficientSolvers();
+    }
 
     if (compactPressure_ && pressureTractionBoundary_ > 0)
     {
@@ -602,6 +1137,14 @@ Foam::compactVariationalState::compactVariationalState
     }
 
 #ifdef USE_PETSC
+    if (eliminate_ && solid_.solidModelDict().found("compactPreconditioner"))
+    {
+        FatalErrorInFunction
+            << "compactPreconditioner acts on the coefficient unknowns and "
+            << "cannot be used with compactCoefficientSolve eliminated"
+            << abort(FatalError);
+    }
+
     if (solid_.solidModelDict().found("compactPreconditioner"))
     {
         // Layout [D | a | (b) | (p)]: D (fields 0, 1) and the pressure
@@ -732,6 +1275,15 @@ void Foam::compactVariationalState::extract
     const scalar pressureUnknownScale
 )
 {
+    if (eliminate_)
+    {
+        // Compact 2: the coefficients are not in x; solve for them at the
+        // cell averages of x
+        solveCoefficients(x, pressureUnknownScale);
+        updateCoefficientFields();
+        return;
+    }
+
     // a_k occupies block fields 2(k+1) and 2(k+1)+1
     forAll(displacementCoeffs_, coeffI)
     {
@@ -758,6 +1310,8 @@ void Foam::compactVariationalState::extract
             pressureCoeffs_[coeffI] *= pressureUnknownScale;
         }
     }
+
+    updateCoefficientFields();
 }
 
 
@@ -776,6 +1330,21 @@ void Foam::compactVariationalState::insert
         0,
         makeList<label>({0, 1})
     );
+
+    if (eliminate_)
+    {
+        // Compact 2: only the cell averages are unknowns
+        if (pPtr)
+        {
+            petsc_.InsertFieldComponents<scalar>
+            (
+                scalarField(pPtr->primitiveField()/pressureUnknownScale),
+                x,
+                blockSize_ - 1
+            );
+        }
+        return;
+    }
 
     forAll(displacementCoeffs_, coeffI)
     {
@@ -820,6 +1389,35 @@ void Foam::compactVariationalState::addDisplacementRows
     // Momentum rows: same equation as every other scheme, divided by F_ref
     const scalar momentumNorm = sqrt(gSum(magSqr(momentumResidual)));
     momentumResidual /= FRef_;
+
+    if (eliminate_)
+    {
+        // Compact 2: the stationarity rows are satisfied by construction
+        // and are not part of the outer system. Optionally show it with
+        // the residual implementation
+        if (reportResidualNorms_)
+        {
+            List<vectorField> Ra;
+            displacementReconstruction().reconstructionResidual
+            (
+                D,
+                displacementCoeffs_,
+                Ra
+            );
+            scalar normSquared = 0;
+            forAll(Ra, coeffI)
+            {
+                normSquared += gSum(magSqr(Ra[coeffI]));
+            }
+
+            Info<< "Compact residual blocks: "
+                << "|R_mechanics|=" << momentumNorm
+                << ", |R_mechanics/F_ref|=" << momentumNorm/FRef_
+                << ", |R_reconstruction| (eliminated)="
+                << sqrt(normSquared) << endl;
+        }
+        return;
+    }
 
     // Stationarity rows of a: gradient of the displacement face-jump
     // functional with respect to each coefficient
@@ -873,6 +1471,33 @@ void Foam::compactVariationalState::addPressureRows
 {
     if (!compactPressure_)
     {
+        return;
+    }
+
+    if (eliminate_)
+    {
+        // Compact 2: b solves these rows already; nothing is added
+        if (reportResidualNorms_)
+        {
+            List<scalarField> Rb;
+            pressureReconstruction().reconstructionResidual
+            (
+                pCellAverages,
+                pressureCoeffs_,
+                Rb
+            );
+            if (pressureTractionBoundary_ > 0)
+            {
+                addPressureTractionBoundaryTerm(pCellAverages, Rb);
+            }
+            scalar normSquared = 0;
+            forAll(Rb, coeffI)
+            {
+                normSquared += gSum(sqr(Rb[coeffI]));
+            }
+            Info<< "Compact pressure reconstruction residual "
+                << "(eliminated) = " << sqrt(normSquared) << endl;
+        }
         return;
     }
 
@@ -946,8 +1571,9 @@ Foam::label Foam::compactVariationalState::insertPressureCoeffJacobian
     const scalar pressureUnknownScale
 ) const
 {
-    if (!compactPressure_)
+    if (!compactPressure_ || eliminate_)
     {
+        // No pressure coefficient unknowns in the outer system
         return 0;
     }
 
@@ -968,6 +1594,12 @@ Foam::label Foam::compactVariationalState::insertDisplacementCoeffJacobian
     Mat jac
 ) const
 {
+    if (eliminate_)
+    {
+        // No coefficient unknowns in the outer system
+        return 0;
+    }
+
     return insertCoefficientHessian
     (
         jac,

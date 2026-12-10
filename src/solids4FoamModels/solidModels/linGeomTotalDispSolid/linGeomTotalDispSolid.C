@@ -383,6 +383,12 @@ bool linGeomTotalDispSolid::evolveSnes()
         compactStatePtr_->preconditioner()->report();
     }
 
+    if (compactStatePtr_.valid())
+    {
+        // Cost of the coefficient solves of the eliminated formulation
+        compactStatePtr_->report();
+    }
+
     // Retrieve the solution
     // Map the PETSc solution to the D field
     vectorField& DI = D();
@@ -1213,7 +1219,10 @@ label linGeomTotalDispSolid::formJacobian
         // with K_DD the usual scalar Laplacian surrogate of the momentum rows
         // and A_rec the exact Hessians of the reconstruction functionals.
         // The couplings between the coefficients and (D, p) are left to the
-        // matrix-free operator
+        // matrix-free operator. With the coefficients eliminated
+        // (compactCoefficientSolve eliminated) there is no A_rec block and P
+        // is the same low-order surrogate as for the least-squares schemes,
+        // with the compact row scaling
         const compactVariationalState& compact = compactStatePtr_();
 
         compact.insertMomentumJacobian(jac, D, impKf_);

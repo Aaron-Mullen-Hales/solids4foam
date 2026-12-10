@@ -347,6 +347,7 @@ higherOrderHelpers/movingLeastSquares/movingLeastSquares.C
 higherOrderHelpers/kExactLeastSquares/kExactLeastSquares.C
 higherOrderHelpers/compactVariationalReconstruction/compactVariationalReconstruction.C
 higherOrderHelpers/compactVariationalReconstruction/compactVariationalState.C
+higherOrderHelpers/compactVariationalReconstruction/compactCoefficientSolver.C
 higherOrderHelpers/hofv/hofvm.C
 higherOrderHelpers/hofv/hofvc.C
 
