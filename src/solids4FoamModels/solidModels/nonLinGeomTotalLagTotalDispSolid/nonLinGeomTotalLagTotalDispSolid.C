@@ -1215,9 +1215,15 @@ label nonLinGeomTotalLagTotalDispSolid::formResidual
     // Note: in the high-order case, the stabilisation is referred to the
     // undeformed configuration; it vanishes on convergence, so this does not
     // change the converged answer.
-    // The compact variational scheme has no momentum stabilisation: its
-    // functional already penalises jumps between neighbouring polynomials
-    if (!compactStatePtr_.valid())
+    // The compact variational scheme needs no momentum stabilisation from
+    // degree 2: its functional already penalises jumps between neighbouring
+    // polynomials. It is added only on request (compactMomentumStabilisation,
+    // required for degree 1)
+    if
+    (
+        !compactStatePtr_.valid()
+     || compactStatePtr_->momentumStabilisation()
+    )
     {
         momentumStabilisation().updateVector(D, &gradD());
         traction += impKf_*momentumStabilisation().faceVector();

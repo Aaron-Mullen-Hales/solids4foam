@@ -1127,11 +1127,15 @@ label linGeomTotalDispSolid::formResidual
     // Add stabilisation to the traction
     // We add this before enforcing the traction condition as the
     // stabilisation is set to zero on traction boundaries
-    // The compact variational scheme has no momentum stabilisation: its
-    // functional already penalises jumps between neighbouring polynomials
-    // which I suppose could be interpreted as having stabilisation but
-    // it is used in a different place/incorporated differently
-    if (!compactStatePtr_.valid())
+    // The compact variational scheme needs no momentum stabilisation from
+    // degree 2: its functional already penalises jumps between neighbouring
+    // polynomials. It is added only on request (compactMomentumStabilisation,
+    // required for degree 1)
+    if
+    (
+        !compactStatePtr_.valid()
+     || compactStatePtr_->momentumStabilisation()
+    )
     {
         momentumStabilisation().updateVector(D, &gradD());
         traction += impKf_*momentumStabilisation().faceVector();

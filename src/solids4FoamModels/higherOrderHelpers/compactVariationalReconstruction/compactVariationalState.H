@@ -90,6 +90,20 @@ Description
         pressureTractionBoundary    beta of the traction-boundary term of the
                                     pressure reconstruction (default 0, off)
         compactPreconditioner { variant diag|lower|upper|full; }  optional
+        compactMomentumStabilisation
+                                    apply the solid model's momentum
+                                    stabilisation (stabilisation.momentum,
+                                    e.g. alpha with its scaleFactor) to the
+                                    compact scheme too (default no). Required
+                                    for polynomialOrder 1: with linear cell
+                                    polynomials the face gradient, the mean
+                                    of the two cell gradients, vanishes for
+                                    the odd-even displacement mode, so only
+                                    the stabilisation controls it (as in the
+                                    standard second-order scheme). From
+                                    degree 2 the face-jump functional already
+                                    couples neighbouring polynomials and no
+                                    stabilisation is needed
 
     2-D (z empty) or 3-D; serial, static (no predictor), with the low-order
     preconditioning matrix (highOrderJacobian false).
@@ -176,6 +190,10 @@ class compactVariationalState
 
         //- Coefficients eliminated from the outer system (Compact 2)
         const bool eliminate_;
+
+        //- Apply the solid model's momentum stabilisation to the compact
+        //  scheme (compactMomentumStabilisation; required for degree 1)
+        const Switch momentumStabilisation_;
 
         //- Coefficient solvers of the eliminated formulation
         autoPtr<compactCoefficientSolver> displacementSolverPtr_;
@@ -340,6 +358,14 @@ public:
             bool eliminated() const
             {
                 return eliminate_;
+            }
+
+            //- True if the solid model should add its momentum
+            //  stabilisation to the compact residual
+            //  (compactMomentumStabilisation)
+            bool momentumStabilisation() const
+            {
+                return momentumStabilisation_;
             }
 
             //- The displacement reconstruction

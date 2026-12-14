@@ -13,6 +13,7 @@ License
 #include "addToRunTimeSelectionTable.H"
 #include "emptyFvPatchFields.H"
 #include "fixedDisplacementFvPatchVectorField.H"
+#include "compatibilityFunctions.H"
 
 namespace Foam
 {
@@ -195,9 +196,16 @@ void compactVariationalReconstruction::calculateCellGeometry() const
 
     const pointField& points = mesh_.points();
     const cellList& cells = mesh_.cells();
-    const List<symmTensor>& secondMoments =
-        mechanicsQuadrature_.secondOrderCellMoments();
+    // Moments of the degree-2 and degree-3 monomials. Degree-1 monomials
+    // have zero mean about the expansion centre, so a linear reconstruction
+    // needs neither (and its cell rule, of order 1, could not provide them)
+    const List<symmTensor>* secondMomentsPtr = nullptr;
     const List<symmTensor3rdOrder>* thirdMomentsPtr = nullptr;
+
+    if (polynomialOrder_ >= 2)
+    {
+        secondMomentsPtr = &mechanicsQuadrature_.secondOrderCellMoments();
+    }
 
     if (polynomialOrder_ >= 3)
     {
@@ -233,7 +241,7 @@ void compactVariationalReconstruction::calculateCellGeometry() const
                 if (dirs.size() == 2)
                 {
                     moments[coeffI] =
-                        secondMoments[cellI].component
+                        (*secondMomentsPtr)[cellI].component
                         (
                             symm2Index(dirs[0], dirs[1])
                         )/scaling;
@@ -291,7 +299,7 @@ void compactVariationalReconstruction::calculateCellGeometry() const
 
             if (m + n == 2)
             {
-                const symmTensor& M = secondMoments[cellI];
+                const symmTensor& M = (*secondMomentsPtr)[cellI];
                 const scalar physical =
                     (m == 2) ? M.xx() : (m == 1) ? M.xy() : M.yy();
                 moments[coeffI] = physical/scaling;
@@ -389,20 +397,18 @@ compactVariationalReconstruction::compactVariationalReconstruction
             << abort(FatalError);
     }
 
-    // polynomialOrder 1 is not supported: with linear cell polynomials the
-    // face gradient (mean of the owner and neighbour gradients) vanishes for
-    // the odd-even (checkerboard) displacement mode, whose minimising
-    // coefficients alternate in sign, so the momentum rows do not see that
-    // mode and, without momentum stabilisation, the system is near-singular.
-    // Checked on the 3-D finite-strain MMS (2026-12-14): N5 error 18x that of
-    // the second-order scheme, no convergence on N10 and N15. From degree 2
-    // the quadratic terms give that mode a non-zero face gradient
-    if (polynomialOrder_ < 2 || polynomialOrder_ > maxPolynomialOrder)
+    // polynomialOrder 1 is accepted here; the solid model must then add its
+    // momentum stabilisation (checked by compactVariationalState): with
+    // linear cell polynomials the face gradient (mean of the owner and
+    // neighbour gradients) vanishes for the odd-even displacement mode.
+    // Without stabilisation, on the 3-D finite-strain MMS (2026-12-14), the
+    // N5 error was 18x that of the second-order scheme and N10, N15 did not
+    // converge. From degree 2 the quadratic terms give that mode a non-zero
+    // face gradient
+    if (polynomialOrder_ < 1 || polynomialOrder_ > maxPolynomialOrder)
     {
         FatalErrorInFunction
-            << typeName << " currently supports polynomialOrder 2 or 3 "
-            << "(polynomialOrder 1 leaves the odd-even displacement mode "
-            << "without a face traction); "
+            << typeName << " currently supports polynomialOrder 1, 2 or 3; "
             << "received " << polynomialOrder_ << abort(FatalError);
     }
 
@@ -1389,6 +1395,68 @@ void compactVariationalReconstruction::clear() const
     variationalQuadrature_.clear();
     clearFaceCentreValueCoeffs();
     calculateCellGeometry();
+}
+
+
+void compactVariationalReconstruction::faceCentreValues
+(
+    const volScalarField&,
+    surfaceScalarField&,
+    surfaceScalarField&
+) const
+{
+    FatalErrorInFunction
+        << "Face-centre values of a scalar field are not available from "
+        << typeName << ": only the displacement coefficients are attached"
+        << abort(FatalError);
+}
+
+
+void compactVariationalReconstruction::faceCentreValues
+(
+    const volVectorField& vf,
+    surfaceVectorField& ownerValues,
+    surfaceVectorField& neighbourValues
+) const
+{
+    // Each side's own cell polynomial at the face centre. valueAtPoint
+    // checks that the displacement coefficients are attached
+    const vectorField& Cf = mesh_.faceCentres();
+    const labelUList& owner = mesh_.owner();
+    const labelUList& neighbour = mesh_.neighbour();
+
+    vectorField& ownerI = Foam::primitiveFieldRef(ownerValues);
+    vectorField& neighbourI = Foam::primitiveFieldRef(neighbourValues);
+
+    for (label faceI = 0; faceI < mesh_.nInternalFaces(); ++faceI)
+    {
+        ownerI[faceI] = valueAtPoint(vf, owner[faceI], Cf[faceI]);
+        neighbourI[faceI] = valueAtPoint(vf, neighbour[faceI], Cf[faceI]);
+    }
+
+    auto& ownerBoundary = Foam::boundaryFieldRef(ownerValues);
+    auto& neighbourBoundary = Foam::boundaryFieldRef(neighbourValues);
+
+    forAll(mesh_.boundary(), patchI)
+    {
+        const fvPatch& patch = mesh_.boundary()[patchI];
+        const labelUList& faceCells = patch.faceCells();
+        vectorField& patchOwner = ownerBoundary[patchI];
+
+        forAll(patch, patchFaceI)
+        {
+            patchOwner[patchFaceI] = valueAtPoint
+            (
+                vf,
+                faceCells[patchFaceI],
+                Cf[patch.start() + patchFaceI]
+            );
+        }
+
+        // No second cell on a physical boundary (serial only, so there are
+        // no processor patches)
+        neighbourBoundary[patchI] = patchOwner;
+    }
 }
 
 

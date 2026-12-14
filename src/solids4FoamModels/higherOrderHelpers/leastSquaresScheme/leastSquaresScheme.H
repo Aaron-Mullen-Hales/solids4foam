@@ -237,7 +237,7 @@ public:
         ) const = 0;
 
         //- Evaluate owner- and neighbour-side scalar values at face centres
-        void faceCentreValues
+        virtual void faceCentreValues
         (
             const volScalarField& vf,
             surfaceScalarField& ownerValues,
@@ -245,7 +245,7 @@ public:
         ) const;
 
         //- Evaluate owner- and neighbour-side vector values at face centres
-        void faceCentreValues
+        virtual void faceCentreValues
         (
             const volVectorField& vf,
             surfaceVectorField& ownerValues,

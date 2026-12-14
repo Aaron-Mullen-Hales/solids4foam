@@ -34,7 +34,8 @@ Description
     system (compactCoefficientSolve coupled, "Compact 1") or solves for them
     at every residual evaluation (eliminated, "Compact 2"). This model only
     calls that class at marked hook points, as linGeomTotalDispSolid does.
-    Displacement-only.
+    No momentum stabilisation for compact unless compactMomentumStabilisation
+    is set (required for polynomialOrder 1). Displacement-only.
 
     More details in:
     P. Cardiff, Z. Tukovic, P. De Jaeger, M. Clancy and A. Ivankovic. A

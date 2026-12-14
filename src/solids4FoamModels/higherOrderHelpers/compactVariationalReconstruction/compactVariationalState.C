@@ -1030,6 +1030,13 @@ Foam::compactVariationalState::compactVariationalState
         )
     ),
     eliminate_(selectElimination(solid)),
+    momentumStabilisation_
+    (
+        solid.solidModelDict().lookupOrDefault<Switch>
+        (
+            "compactMomentumStabilisation", false
+        )
+    ),
     displacementSolverPtr_(),
     pressureSolverPtr_(),
     writeCoefficients_
@@ -1046,6 +1053,32 @@ Foam::compactVariationalState::compactVariationalState
    ,preconditionerPtr_()
 #endif
 {
+    // Degree 1 needs the momentum stabilisation: the face gradient of linear
+    // cell polynomials (mean of the two cell gradients) is zero for the
+    // odd-even displacement mode, whose minimising coefficients alternate
+    // in sign, so the momentum rows alone do not control that mode
+    if
+    (
+        displacementReconstruction().polynomialOrder() == 1
+     && !momentumStabilisation_
+    )
+    {
+        FatalErrorInFunction
+            << compactVariationalReconstruction::typeName
+            << " with polynomialOrder 1 requires "
+            << "compactMomentumStabilisation yes (and a positive "
+            << "stabilisation.momentum scaleFactor, e.g. alpha 0.1): linear "
+            << "cell polynomials leave the odd-even displacement mode without "
+            << "a face traction" << abort(FatalError);
+    }
+
+    if (momentumStabilisation_)
+    {
+        Info<< "Compact variational: the momentum stabilisation of the "
+            << "solid model is applied (compactMomentumStabilisation)"
+            << endl;
+    }
+
     // Limits of the current implementation
     if (solid_.highOrderJacobian())
     {

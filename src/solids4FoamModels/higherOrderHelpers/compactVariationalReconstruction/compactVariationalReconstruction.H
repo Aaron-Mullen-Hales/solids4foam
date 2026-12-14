@@ -27,21 +27,24 @@ Description
     not own the coefficients. They are owned by compactVariationalState,
     which also places them in the PETSc vector of the solid model.
 
-    Variational reconstruction of degree p=2 or p=3 following Wang et al.,
+    Variational reconstruction of degree p=1, 2 or 3 following Wang et al.,
     JCP 337 (2017), 1-26, on 2-D meshes (z empty) and 3-D meshes. The
     non-constant coefficient fields are algebraic state supplied by the
     caller; they are never reconstructed from the cell-average field.
-    Degree 1 is not supported: the face gradient of linear cell polynomials
-    does not see the odd-even displacement mode (see the constructor).
+    Degree 1 needs the solid model's momentum stabilisation
+    (compactMomentumStabilisation, see compactVariationalState): the face
+    gradient of linear cell polynomials does not see the odd-even
+    displacement mode.
 
     The zero-mean basis of Wang Eq. (3) is generated from monomial exponents
     in graded order with the x power descending; in 2-D:
 
+        p=1: x, y
         p=2: x, y, x^2, xy, y^2
         p=3: x, y, x^2, xy, y^2, x^3, x^2y, xy^2, y^3
 
-    and in 3-D the corresponding monomials in x, y and z (9 for p=2, 19 for
-    p=3), with delta_x=(x-x_P)/Delta_x (and likewise y, z), x_P the centroid
+    and in 3-D the corresponding monomials in x, y and z (3 for p=1, 9 for
+    p=2, 19 for p=3), with delta_x=(x-x_P)/Delta_x (and likewise y, z), x_P the centroid
     of the cell quadrature region and Delta the cell half-widths of Wang
     Eq. (4). Every basis function is the monomial minus its cell mean, the
     dimensionless cell moment being taken from the exact cell quadrature
@@ -451,6 +454,27 @@ public:
         const volVectorField& vf,
         const label cellID,
         const point& x
+    ) const;
+
+    //- Owner- and neighbour-side values at the face centres from the cell
+    //  polynomials (used by the high-order alpha stabilisation): scalar
+    //  fields have no attached coefficients, so this one stops
+    virtual void faceCentreValues
+    (
+        const volScalarField& vf,
+        surfaceScalarField& ownerValues,
+        surfaceScalarField& neighbourValues
+    ) const;
+
+    //- Owner- and neighbour-side values at the face centres from the cell
+    //  polynomials of the attached displacement state. On physical
+    //  boundaries the neighbour value is the owner value, as in
+    //  leastSquaresScheme (the caller applies its boundary policy)
+    virtual void faceCentreValues
+    (
+        const volVectorField& vf,
+        surfaceVectorField& ownerValues,
+        surfaceVectorField& neighbourValues
     ) const;
 
     virtual void fGrad
