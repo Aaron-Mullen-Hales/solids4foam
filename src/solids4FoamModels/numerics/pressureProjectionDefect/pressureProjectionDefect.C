@@ -26,7 +26,18 @@ License
 
 Foam::label Foam::pressureProjectionDefect::nMonomials() const
 {
+    // Degree <= order_ in nDims() variables
+    if (nDims() == 3)
+    {
+        return (order_ + 1)*(order_ + 2)*(order_ + 3)/6;
+    }
     return (order_ + 1)*(order_ + 2)/2;
+}
+
+
+Foam::label Foam::pressureProjectionDefect::nDims() const
+{
+    return mesh_.nSolutionD();
 }
 
 
@@ -42,7 +53,7 @@ Foam::direction Foam::pressureProjectionDefect::emptyDirection() const
     }
 
     FatalErrorInFunction
-        << "pressureProjectionDefect is implemented for 2-D meshes only"
+        << "No empty direction: the mesh is not 2-D"
         << abort(FatalError);
 
     return 0;
@@ -51,37 +62,69 @@ Foam::direction Foam::pressureProjectionDefect::emptyDirection() const
 
 void Foam::pressureProjectionDefect::calcOperator()
 {
-    const direction emptyCmpt = emptyDirection();
-    direction d1 = 0;
-    direction d2 = 0;
+    // Solution directions (2 or 3) and monomial exponents, ordered by
+    // degree and, within a degree, lexicographically decreasing (in 2-D:
+    // (deg,0), (deg-1,1), ..., (0,deg), as before)
+    const bool threeD = (nDims() == 3);
+    if (!threeD && nDims() != 2)
+    {
+        FatalErrorInFunction
+            << "pressureProjectionDefect needs a 2-D or 3-D mesh"
+            << abort(FatalError);
+    }
+    const direction emptyCmpt = threeD ? direction(0) : emptyDirection();
+    FixedList<direction, 3> dirs(direction(0));
     {
         label i = 0;
         for (direction cmpt = 0; cmpt < vector::nComponents; ++cmpt)
         {
-            if (cmpt != emptyCmpt)
+            if (threeD || cmpt != emptyCmpt)
             {
-                (i == 0 ? d1 : d2) = cmpt;
-                ++i;
+                dirs[i++] = cmpt;
             }
         }
     }
+    const label nD = threeD ? 3 : 2;
 
     const label nM = nMonomials();
-    List<labelPair> mons(nM);
+    List<FixedList<label, 3>> mons(nM);
     {
         label i = 0;
         for (label deg = 0; deg <= order_; ++deg)
         {
             for (label a = deg; a >= 0; --a)
             {
-                mons[i++] = labelPair(a, deg - a);
+                if (threeD)
+                {
+                    for (label b = deg - a; b >= 0; --b)
+                    {
+                        FixedList<label, 3> m;
+                        m[0] = a; m[1] = b; m[2] = deg - a - b;
+                        mons[i++] = m;
+                    }
+                }
+                else
+                {
+                    FixedList<label, 3> m;
+                    m[0] = a; m[1] = deg - a; m[2] = 0;
+                    mons[i++] = m;
+                }
             }
         }
     }
+    auto monomial = [&](const vector& d, const label i)
+    {
+        scalar v = 1;
+        for (label k = 0; k < nD; ++k)
+        {
+            v *= pow(d[dirs[k]], mons[i][k]);
+        }
+        return v;
+    };
 
     const vectorField& C = mesh_.C().primitiveField();
     const scalarField& V = mesh_.V().field();
-    const scalar depth = mesh_.bounds().span()[emptyCmpt];
+    const scalar depth = threeD ? 1.0 : mesh_.bounds().span()[emptyCmpt];
     const labelListList& cellCells = mesh_.cellCells();
 
     // Boundary cells: a face on a non-empty patch
@@ -114,8 +157,7 @@ void Foam::pressureProjectionDefect::calcOperator()
             const vector d = (C[cellJ] - x0)/h;
             forAll(mons, i)
             {
-                row[i] =
-                    pow(d[d1], mons[i].first())*pow(d[d2], mons[i].second());
+                row[i] = monomial(d, i);
             }
         }
         else
@@ -130,9 +172,7 @@ void Foam::pressureProjectionDefect::calcOperator()
                 const vector d = (pts[q] - x0)/h;
                 forAll(mons, i)
                 {
-                    row[i] += wts[q]
-                       *pow(d[d1], mons[i].first())
-                       *pow(d[d2], mons[i].second());
+                    row[i] += wts[q]*monomial(d, i);
                 }
                 wSum += wts[q];
             }
@@ -162,7 +202,8 @@ void Foam::pressureProjectionDefect::calcOperator()
     forAll(rowCells_, rowI)
     {
         const label cellP = rowCells_[rowI];
-        const scalar h = Foam::sqrt(mag(V[cellP]/depth));
+        const scalar h =
+            threeD ? Foam::cbrt(mag(V[cellP])) : Foam::sqrt(mag(V[cellP]/depth));
         const vector& x0 = C[cellP];
 
         DynamicList<label> seen;

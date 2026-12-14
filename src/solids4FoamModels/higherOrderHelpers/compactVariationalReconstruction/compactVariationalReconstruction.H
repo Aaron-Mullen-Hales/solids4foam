@@ -27,21 +27,25 @@ Description
     not own the coefficients. They are owned by compactVariationalState,
     which also places them in the PETSc vector of the solid model.
 
-    Proof-of-concept two-dimensional variational reconstruction of degree
-    p=2 or p=3 following Wang et al., JCP 337 (2017), 1-26. The non-constant
-    coefficient fields are algebraic state supplied by the caller; they are
-    never reconstructed from the cell-average field.
+    Variational reconstruction of degree p=2 or p=3 following Wang et al.,
+    JCP 337 (2017), 1-26, on 2-D meshes (z empty) and 3-D meshes. The
+    non-constant coefficient fields are algebraic state supplied by the
+    caller; they are never reconstructed from the cell-average field.
+    Degree 1 is not supported: the face gradient of linear cell polynomials
+    does not see the odd-even displacement mode (see the constructor).
 
     The zero-mean basis of Wang Eq. (3) is generated from monomial exponents
-    (m,n) in graded order with the x power descending:
+    in graded order with the x power descending; in 2-D:
 
         p=2: x, y, x^2, xy, y^2
         p=3: x, y, x^2, xy, y^2, x^3, x^2y, xy^2, y^3
 
-    with delta_x=(x-x_P)/Delta_x, delta_y=(y-y_P)/Delta_y and the cell
-    half-widths of Wang Eq. (4). Every basis function is
-    delta_x^m delta_y^n - mean(delta_x^m delta_y^n), where the dimensionless
-    cell moment is taken from the exact cell quadrature moments.
+    and in 3-D the corresponding monomials in x, y and z (9 for p=2, 19 for
+    p=3), with delta_x=(x-x_P)/Delta_x (and likewise y, z), x_P the centroid
+    of the cell quadrature region and Delta the cell half-widths of Wang
+    Eq. (4). Every basis function is the monomial minus its cell mean, the
+    dimensionless cell moment being taken from the exact cell quadrature
+    moments.
 
     The interfacial jump integration is Wang Eq. (7): normal derivatives
     only, orders 0..p, each weighted by d^r/r!, with the 1/d prefactor;
@@ -78,8 +82,8 @@ public:
     //- Highest supported polynomial degree
     static const label maxPolynomialOrder = 3;
 
-    //- Largest supported coefficient count, C(3+2,2)-1
-    static const label maxCoefficients = 9;
+    //- Largest supported coefficient count, C(3+3,3)-1 (3-D, p = 3)
+    static const label maxCoefficients = 19;
 
     //- Wang rows at one physical point: row[r][l] = (d^r/r!) d^r phi_l/dn^r
     //  for r=0..polynomialOrder(); row[0] holds the basis values
@@ -97,6 +101,9 @@ private:
     //- Polynomial degree: 2 or 3
     const label polynomialOrder_;
 
+    //- Number of space dimensions of the reconstruction: 2 (z empty) or 3
+    const label nD_;
+
     //- Number of non-constant monomials, C(p+2,2)-1
     const label nCoefficients_;
 
@@ -107,8 +114,9 @@ private:
     //  solid model
     const label functionalLengthPower_;
 
-    //- Monomial exponents (m,n) of delta_x^m delta_y^n, graded order
-    List<FixedList<label, 2>> exponents_;
+    //- Monomial exponents (m,n,l) of delta_x^m delta_y^n delta_z^l, graded
+    //  order (l = 0 in 2-D)
+    List<FixedList<label, 3>> exponents_;
 
     //- Existing mechanics convention: cell p, face p-1
     mutable fvMeshQuadrature mechanicsQuadrature_;
@@ -170,12 +178,14 @@ private:
         List<Field<Type>>& result
     ) const;
 
-    //- Dimensionless cell mean of delta_x^m delta_y^n for m+n <= p
+    //- Dimensionless cell mean of delta_x^m delta_y^n delta_z^l for
+    //  m+n+l <= p
     scalar monomialMean
     (
         const label cellI,
         const label m,
-        const label n
+        const label n,
+        const label l = 0
     ) const;
 
     //- Deliberately unavailable LS coefficient operation
@@ -245,7 +255,7 @@ public:
     }
 
     //- Monomial exponents in coefficient order
-    const List<FixedList<label, 2>>& exponents() const
+    const List<FixedList<label, 3>>& exponents() const
     {
         return exponents_;
     }

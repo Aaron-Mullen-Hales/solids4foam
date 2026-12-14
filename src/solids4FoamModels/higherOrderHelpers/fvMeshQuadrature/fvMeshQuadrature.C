@@ -834,6 +834,9 @@ void fvMeshQuadrature::calcQuadPointsAndWeights3D() const
     CompactListList<point>& faceQP = autoPtrRef(faceQuadPointsPtr_);
     CompactListList<scalar>& faceQW = autoPtrRef(faceQuadWeightsPtr_);
 
+    faceQuadNormalsPtr_.set(new CompactListList<vector>(quadPtsPerFace));
+    CompactListList<vector>& faceQN = autoPtrRef(faceQuadNormalsPtr_);
+
     forAll(faceTri, faceI)
     {
 #ifndef OPENFOAM_COM
@@ -854,12 +857,14 @@ void fvMeshQuadrature::calcQuadPointsAndWeights3D() const
             const scalar triArea = tp.mag();
             const List<point>& points = tq.points();
             const List<scalar>& weights = tq.weights();
+            const vector triN = tp.areaNormal()/max(mag(tp.areaNormal()), VSMALL);
 
             forAll(points, i)
             {
                 const label pos = tI*nTriQP + i;
                 faceQP[faceI][pos] = points[i];
                 faceQW[faceI][pos] = weights[i]*triArea;
+                faceQN[faceI][pos] = triN;
             }
         }
     }
@@ -973,6 +978,15 @@ void fvMeshQuadrature::calcQuadPointsAndWeights3D() const
             forAll(c, fI)
             {
                 const label faceI = c[fI];
+
+                // Signed sub-tetrahedron volumes, positive when the face
+                // triangle faces away from the cell centre: an inverted
+                // sub-tetrahedron (non-convex cell, warped face) then counts
+                // negatively and the cell rule integrates over the region
+                // bounded by the triangulated faces, consistent with the face
+                // rule (discrete divergence theorem)
+                const scalar orient =
+                    (mesh.faceOwner()[faceI] == cellI) ? 1.0 : -1.0;
 #ifndef OPENFOAM_COM
                 const List<storedTriPoints>& tris = faceTri[faceI];
 #else
@@ -990,7 +1004,7 @@ void fvMeshQuadrature::calcQuadPointsAndWeights3D() const
                         tp.b(),
                         tp.c()
                     );
-                    const scalar tetV = mag(subTet.mag());
+                    const scalar tetV = orient*subTet.mag();
 
                     const tetQuadrature tq
                     (
@@ -1003,7 +1017,7 @@ void fvMeshQuadrature::calcQuadPointsAndWeights3D() const
 #else
                     const genericTriPoints& tp = tris[triI];
                     const tetPoints subTet(cellC, tp.a(), tp.b(), tp.c());
-                    const scalar tetV = mag(tetPointRef(subTet).mag());
+                    const scalar tetV = orient*tetPointRef(subTet).mag();
 
                     const tetQuadrature tq(subTet, cellOrder_);
 #endif
@@ -1060,8 +1074,12 @@ void fvMeshQuadrature::calcFirstOrderCellMoments() const
     const CompactListList<point>& quadPoints = cellQuadPoints();
     const CompactListList<scalar>& quadWeights = cellQuadWeights();
 #endif
-    const vectorField& cellCentres = mesh_.C();
-    const scalarField& cellVolumes = mesh_.V();
+    const vectorField& cellCentres = quadratureCentroids();
+    // Normalise by the volume of the quadrature region (the sum of the cell
+    // weights), which is bounded by the triangulated faces. It equals
+    // mesh.V() for planar faces, but not on warped polyhedral faces, where
+    // dividing by mesh.V() would make the mean of a constant differ from one
+    const scalarField cellVolumes(quadratureVolumes());
 
     firstOrderCellMomentsPtr_.set
     (
@@ -1131,8 +1149,12 @@ void fvMeshQuadrature::calcCellMoments() const
     const CompactListList<point>& quadPoints = cellQuadPoints();
     const CompactListList<scalar>& quadWeights = cellQuadWeights();
 #endif
-    const vectorField& cellCentres = mesh_.C();
-    const scalarField& cellVolumes = mesh_.V();
+    const vectorField& cellCentres = quadratureCentroids();
+    // Normalise by the volume of the quadrature region (the sum of the cell
+    // weights), which is bounded by the triangulated faces. It equals
+    // mesh.V() for planar faces, but not on warped polyhedral faces, where
+    // dividing by mesh.V() would make the mean of a constant differ from one
+    const scalarField cellVolumes(quadratureVolumes());
 
     secondOrderCellMomentsPtr_.set
     (
@@ -1267,6 +1289,84 @@ const CompactListList<scalar>& fvMeshQuadrature::faceQuadWeights() const
     return autoPtrRef(faceQuadWeightsPtr_);
 }
 
+const scalarField& fvMeshQuadrature::quadratureVolumes() const
+{
+    if (quadVolumesPtr_.empty())
+    {
+        const CompactListList<scalar>& w = cellQuadWeights();
+        quadVolumesPtr_.set(new scalarField(mesh_.nCells(), 0.0));
+        scalarField& V = autoPtrRef(quadVolumesPtr_);
+        forAll(V, cellI)
+        {
+            forAll(w[cellI], qI)
+            {
+                V[cellI] += w[cellI][qI];
+            }
+        }
+    }
+    return autoPtrRef(quadVolumesPtr_);
+}
+
+
+const vectorField& fvMeshQuadrature::quadratureCentroids() const
+{
+    if (quadCentroidsPtr_.empty())
+    {
+        const CompactListList<point>& x = cellQuadPoints();
+        const CompactListList<scalar>& w = cellQuadWeights();
+        const scalarField& V = quadratureVolumes();
+        const vectorField& C = mesh_.C();
+        quadCentroidsPtr_.set(new vectorField(C));
+        vectorField& c = autoPtrRef(quadCentroidsPtr_);
+        forAll(c, cellI)
+        {
+            // accumulate about mesh.C() to limit round-off
+            vector s = vector::zero;
+            forAll(w[cellI], qI)
+            {
+                s += w[cellI][qI]*(x[cellI][qI] - C[cellI]);
+            }
+            c[cellI] = C[cellI] + s/V[cellI];
+        }
+        if (mesh_.nGeometricD() == 2)
+        {
+            // keep the out-of-plane coordinate of the 2-D cell centres
+            forAll(c, cellI)
+            {
+                c[cellI].z() = C[cellI].z();
+            }
+        }
+    }
+    return autoPtrRef(quadCentroidsPtr_);
+}
+
+
+const CompactListList<vector>& fvMeshQuadrature::faceQuadNormals() const
+{
+    // Built with the points in the 3-D (triangulated) path; otherwise (2-D,
+    // one point per face) every point takes the face unit normal
+    const CompactListList<scalar>& w = faceQuadWeights();
+
+    if (faceQuadNormalsPtr_.empty() || faceQuadNormalsPtr_().size() != w.size())
+    {
+        faceQuadNormalsPtr_.set(new CompactListList<vector>(w.sizes()));
+        CompactListList<vector>& n = autoPtrRef(faceQuadNormalsPtr_);
+        const vectorField& Sf = mesh_.faceAreas();
+
+        forAll(n, faceI)
+        {
+            const vector nf = Sf[faceI]/max(mag(Sf[faceI]), VSMALL);
+            forAll(n[faceI], qI)
+            {
+                n[faceI][qI] = nf;
+            }
+        }
+    }
+
+    return autoPtrRef(faceQuadNormalsPtr_);
+}
+
+
 const CompactListList<point>& fvMeshQuadrature::cellQuadPoints() const
 {
     if (cellQuadPointsPtr_.empty())
@@ -1349,6 +1449,9 @@ void fvMeshQuadrature::clear()
     processorFaceQuadratureSynchronised_ = false;
     faceQuadPointsPtr_.clear();
     faceQuadWeightsPtr_.clear();
+    faceQuadNormalsPtr_.clear();
+    quadVolumesPtr_.clear();
+    quadCentroidsPtr_.clear();
     cellQuadPointsPtr_.clear();
     cellQuadWeightsPtr_.clear();
     firstOrderCellMomentsPtr_.clear();

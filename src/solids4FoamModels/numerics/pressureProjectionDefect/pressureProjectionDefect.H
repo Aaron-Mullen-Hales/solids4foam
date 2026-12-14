@@ -92,8 +92,11 @@ class pressureProjectionDefect
 
     // Private Member Functions
 
-        //- Number of monomials of degree <= order_ in 2-D
+        //- Number of monomials of degree <= order_ in nDims() variables
         label nMonomials() const;
+
+        //- Number of solution directions of the mesh (2 or 3)
+        label nDims() const;
 
         //- Empty (out-of-plane) direction of the 2-D mesh
         direction emptyDirection() const;

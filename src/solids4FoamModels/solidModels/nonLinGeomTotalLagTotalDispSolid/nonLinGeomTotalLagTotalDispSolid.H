@@ -24,6 +24,18 @@ Description
 
     The stress is calculated by the run-time selectable mechanical law.
 
+    High-order residual (highOrderResidual true): the displacement gradient
+    at the face quadrature points comes from the selected reconstruction,
+    the mechanical law gives the stress there, and the nominal (first
+    Piola-Kirchhoff) traction is integrated over each face. With the compact
+    variational reconstruction (displacement type compactVariational) the
+    gradients come from the polynomial coefficients held by
+    compactVariationalState, which also adds their rows to the nonlinear
+    system (compactCoefficientSolve coupled, "Compact 1") or solves for them
+    at every residual evaluation (eliminated, "Compact 2"). This model only
+    calls that class at marked hook points, as linGeomTotalDispSolid does.
+    Displacement-only.
+
     More details in:
     P. Cardiff, Z. Tukovic, P. De Jaeger, M. Clancy and A. Ivankovic. A
     Lagrangian cell-centred finite volume method for metal forming simulation,
@@ -43,6 +55,7 @@ SourceFiles
 #include "solidModel.H"
 #include "foamPetscSnesHelper.H"
 #include "hofvc.H"
+#include "compactVariationalState.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -100,6 +113,11 @@ class nonLinGeomTotalLagTotalDispSolid
 
         //- Predict new time-step fields using the velocity field
         const Switch predictor_;
+
+        //- Polynomial coefficients of the compact variational reconstruction
+        //  (null for every other reconstruction). Constructed before
+        //  blockSize_, which it sets
+        autoPtr<compactVariationalState> compactStatePtr_;
 
         //- Number of unknowns per cell, used by PETSc SNES solver
         const label blockSize_;
@@ -225,6 +243,13 @@ public:
                 Mat jac,       // Jacobian
                 const Vec x    // Solution
             );
+
+            //- Physics preconditioner with PC access: the compact block
+            //  preconditioner when selected, else the default
+            virtual label preconditionWithPC(PC pc, Vec y, const Vec x);
+
+            //- Set up the compact block preconditioner, when selected
+            virtual label setUpPreconditioner(PC pc);
 #endif // USE_PETSC
 
             //- Traction boundary surface normal gradient

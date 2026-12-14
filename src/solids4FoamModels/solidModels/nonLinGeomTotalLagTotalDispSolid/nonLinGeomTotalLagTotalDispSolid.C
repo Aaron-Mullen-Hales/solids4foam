@@ -567,6 +567,17 @@ bool nonLinGeomTotalLagTotalDispSolid::evolveSnes()
     // Solve the nonlinear system and check the convergence
     foamPetscSnesHelper::solve();
 
+    if (compactStatePtr_.valid())
+    {
+        // Compact variational: block-preconditioner and coefficient-solve
+        // statistics, when selected
+        if (compactStatePtr_->preconditioner())
+        {
+            compactStatePtr_->preconditioner()->report();
+        }
+        compactStatePtr_->report();
+    }
+
     // Retrieve the solution
     // Map the PETSc solution to the D field
     vectorField& DI = D();
@@ -581,6 +592,12 @@ bool nonLinGeomTotalLagTotalDispSolid::evolveSnes()
     );
 
     D().correctBoundaryConditions();
+
+    if (compactStatePtr_.valid())
+    {
+        // Compact variational: the polynomial coefficients of the solution
+        compactStatePtr_->extract(foamPetscSnesHelper::solution(), 1.0);
+    }
 
     if (solvePressure())
     {
@@ -603,7 +620,14 @@ bool nonLinGeomTotalLagTotalDispSolid::evolveSnes()
     if (highOrderResidual())
     {
         // Update the kinematic fields using the high-order gradient
-        gradD() = displacementLeastSquares().grad(D());
+        if (compactStatePtr_.valid())
+        {
+            compactStatePtr_->cellGradients(gradD().primitiveFieldRef());
+        }
+        else
+        {
+            gradD() = displacementLeastSquares().grad(D());
+        }
         F_ = I + gradD().T();
         Finv_ = inv(F_);
         J_ = det(F_);
@@ -726,9 +750,17 @@ nonLinGeomTotalLagTotalDispSolid::nonLinGeomTotalLagTotalDispSolid
     rKappaPtr_(),
     dpdtPtr_(),
     predictor_(solidModelDict().lookupOrDefault<Switch>("predictor", false)),
+    compactStatePtr_
+    (
+        compactVariationalState::active(*this)
+      ? new compactVariationalState(*this, *this, impK_, solvePressure())
+      : nullptr
+    ),
     blockSize_
     (
-        solvePressure()
+        compactStatePtr_.valid()
+      ? compactStatePtr_->blockSize()
+      : solvePressure()
       ? label(solidModel::twoD() ? 3 : 4)
       : label(solidModel::twoD() ? 2 : 3)
     ),
@@ -747,6 +779,15 @@ nonLinGeomTotalLagTotalDispSolid::nonLinGeomTotalLagTotalDispSolid
     )
 {
     DisRequired();
+
+    if (compactStatePtr_.valid() && solvePressure())
+    {
+        // The high-order residual of this model is displacement-only
+        FatalErrorInFunction
+            << compactVariationalReconstruction::typeName
+            << " is displacement-only in " << typeName
+            << ": set solvePressure false" << abort(FatalError);
+    }
 
     // Force all required old-time fields to be created
     fvm::d2dt2(D());
@@ -977,7 +1018,17 @@ label nonLinGeomTotalLagTotalDispSolid::initialiseJacobian(Mat& jac)
 label nonLinGeomTotalLagTotalDispSolid::initialiseSolution(Vec& x)
 {
     // Initialise based on mesh.nCells()
-    return foamPetscSnesHelper::initialiseSolution(x, mesh(), blockSize_);
+    const label error =
+        foamPetscSnesHelper::initialiseSolution(x, mesh(), blockSize_);
+
+    if (!error && compactStatePtr_.valid())
+    {
+        // Compact variational: the initial guess holds D and the polynomial
+        // coefficients
+        compactStatePtr_->insert(x, D(), nullptr, 1.0);
+    }
+
+    return error;
 }
 
 
@@ -1002,6 +1053,13 @@ label nonLinGeomTotalLagTotalDispSolid::formResidual
       : makeList<label>({0,1,2})
     );
 
+    if (compactStatePtr_.valid())
+    {
+        // Compact variational: copy (or, if eliminated, solve for) the
+        // polynomial coefficients too
+        compactStatePtr_->extract(x, 1.0);
+    }
+
     // Enforce the boundary conditions
     D.correctBoundaryConditions();
 
@@ -1015,11 +1073,21 @@ label nonLinGeomTotalLagTotalDispSolid::formResidual
 
     if (highOrderResidual())
     {
-        // Update cell-centre gradient of displacement
-        gradD() = displacementLeastSquares().grad(D);
+        if (compactStatePtr_.valid())
+        {
+            // Compact variational: the cell polynomials come straight from
+            // the coefficient unknowns
+            compactStatePtr_->cellGradients(gradD().primitiveFieldRef());
+            compactStatePtr_->faceGradients(gradDQuad());
+        }
+        else
+        {
+            // Update cell-centre gradient of displacement
+            gradD() = displacementLeastSquares().grad(D);
 
-        // Update gradient of displacement at face quadrature points
-        mechanical().grad(D, gradDQuad());
+            // Update gradient of displacement at face quadrature points
+            mechanical().grad(D, gradDQuad());
+        }
     }
     else
     {
@@ -1146,9 +1214,14 @@ label nonLinGeomTotalLagTotalDispSolid::formResidual
     // is set to zero on traction boundaries
     // Note: in the high-order case, the stabilisation is referred to the
     // undeformed configuration; it vanishes on convergence, so this does not
-    // change the converged answer
-    momentumStabilisation().updateVector(D, &gradD());
-    traction += impKf_*momentumStabilisation().faceVector();
+    // change the converged answer.
+    // The compact variational scheme has no momentum stabilisation: its
+    // functional already penalises jumps between neighbouring polynomials
+    if (!compactStatePtr_.valid())
+    {
+        momentumStabilisation().updateVector(D, &gradD());
+        traction += impKf_*momentumStabilisation().faceVector();
+    }
 
     // Calculate the force at the faces
     surfaceVectorField force
@@ -1193,6 +1266,13 @@ label nonLinGeomTotalLagTotalDispSolid::formResidual
     residual -= fvOptions()(ds_, const_cast<volVectorField&>(D))().source();
 #endif
 
+    if (compactStatePtr_.valid())
+    {
+        // Scale the momentum rows and add the rows of the displacement
+        // polynomial coefficients
+        compactStatePtr_->addDisplacementRows(residual, D, f);
+    }
+
     // Copy the residual into the f field
     foamPetscSnesHelper::InsertFieldComponents<vector>
     (
@@ -1229,6 +1309,20 @@ label nonLinGeomTotalLagTotalDispSolid::formJacobian
 
     // Enforce the boundary conditions
     D.correctBoundaryConditions();
+
+    if (compactStatePtr_.valid())
+    {
+        // Compact variational: block approximation P = diag(K_DD, A_rec),
+        // as in linGeomTotalDispSolid. K_DD is the scalar Laplacian
+        // surrogate of the momentum rows (impK, the small-strain stiffness:
+        // it only preconditions), A_rec the exact Hessian of the
+        // reconstruction functional. The coupling between the coefficients
+        // and D, and the geometric nonlinearity, are left to the matrix-free
+        // operator. Eliminated coefficients (Compact 2) have no A_rec block
+        const compactVariationalState& compact = compactStatePtr_();
+        compact.insertMomentumJacobian(jac, D, impKf_);
+        return compact.insertDisplacementCoeffJacobian(jac);
+    }
 
     if (solvePressure())
     {
@@ -1399,6 +1493,35 @@ label nonLinGeomTotalLagTotalDispSolid::formJacobian
 }
 
 #endif // USE_PETSC
+
+#ifdef USE_PETSC
+label nonLinGeomTotalLagTotalDispSolid::setUpPreconditioner(PC pc)
+{
+    if (compactStatePtr_.valid() && compactStatePtr_->preconditioner())
+    {
+        return compactStatePtr_->preconditioner()->setUp(pc);
+    }
+
+    return foamPetscSnesHelper::setUpPreconditioner(pc);
+}
+
+
+label nonLinGeomTotalLagTotalDispSolid::preconditionWithPC
+(
+    PC pc,
+    Vec y,
+    const Vec x
+)
+{
+    if (compactStatePtr_.valid() && compactStatePtr_->preconditioner())
+    {
+        return compactStatePtr_->preconditioner()->apply(pc, x, y);
+    }
+
+    return foamPetscSnesHelper::preconditionWithPC(pc, y, x);
+}
+#endif
+
 
 tmp<vectorField> nonLinGeomTotalLagTotalDispSolid::tractionBoundarySnGrad
 (

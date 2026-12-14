@@ -103,12 +103,12 @@ Foam::label Foam::compactVariationalState::calcBlockSize() const
 {
     if (eliminate_)
     {
-        // Only the cell averages remain in the outer system: [Dx Dy | p]
-        return solvePressure_ ? 3 : 2;
+        // Only the cell averages remain in the outer system: [D | p]
+        return solvePressure_ ? nComponents_ + 1 : nComponents_;
     }
 
-    // [Dx Dy | a1x a1y ... aKx aKy | b1 ... bKp | p]
-    label size = 2*(displacementCoeffs_.size() + 1);
+    // [D | a1 ... aK | b1 ... bKp | p], nComponents_ scalars per D and a_k
+    label size = nComponents_*(displacementCoeffs_.size() + 1);
 
     if (solvePressure_)
     {
@@ -152,14 +152,14 @@ void Foam::compactVariationalState::writeInfo() const
     {
         Info<< "Compact variational coefficients eliminated from the outer "
             << "system (compactCoefficientSolve eliminated): the outer cell "
-            << "block is [Dx Dy" << (solvePressure_ ? " p" : "")
+            << "block is [D" << (solvePressure_ ? " p" : "")
             << "] and the coefficients are solved at every residual "
             << "evaluation" << endl;
     }
 
     Info<< "Compact variational algebraic cell block:" << nl
-        << "    [Dx Dy a1x a1y ... a" << reconstruction.nCoefficients()
-        << "x a" << reconstruction.nCoefficients() << "y]" << nl
+        << "    [D a1 ... a" << reconstruction.nCoefficients() << "], "
+        << nComponents_ << " displacement components" << nl
         << "    polynomialOrder = " << reconstruction.polynomialOrder()
         << ", coefficients per component = "
         << reconstruction.nCoefficients() << nl
@@ -704,8 +704,12 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
             forAll(c[coeffI], cellI)
             {
                 const label i = cellI*nCoeff + coeffI;
-                c[coeffI][cellI] =
-                    vector(testValue(i, 0.3), testValue(i, 1.1), 0);
+                c[coeffI][cellI] = vector
+                (
+                    testValue(i, 0.3),
+                    testValue(i, 1.1),
+                    nComponents_ == 3 ? testValue(i, 2.3) : 0
+                );
             }
         }
 
@@ -714,8 +718,9 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
         displacementReconstruction().reconstructionResidual(D, zero, R0);
 
         scalar worst = 0;
-        for (direction cmpt = 0; cmpt < 2; ++cmpt)
+        forAll(components_, i)
         {
+            const direction cmpt = components_[i];
             List<scalarField> cc(nCoeff), Rcc(nCoeff), R0c(nCoeff);
             forAll(cc, coeffI)
             {
@@ -885,7 +890,7 @@ void Foam::compactVariationalState::solveCoefficients
     // the coefficients must belong to exactly this state
     {
         vectorField Dx(D.primitiveField());
-        petsc_.ExtractFieldComponents<vector>(x, Dx, 0, makeList<label>({0, 1}));
+        petsc_.ExtractFieldComponents<vector>(x, Dx, 0, components_);
         if (Dx != D.primitiveField())
         {
             FatalErrorInFunction
@@ -909,12 +914,7 @@ void Foam::compactVariationalState::solveCoefficients
         displacementCoeffs_,
         Ra0
     );
-    displacementSolverPtr_->solve
-    (
-        Ra0,
-        displacementCoeffs_,
-        makeList<label>({0, 1})
-    );
+    displacementSolverPtr_->solve(Ra0, displacementCoeffs_, components_);
 
     if (!compactPressure_)
     {
@@ -994,6 +994,11 @@ Foam::compactVariationalState::compactVariationalState
 :
     solid_(solid),
     petsc_(petsc),
+    nComponents_(solid.twoD() ? 2 : 3),
+    components_
+    (
+        solid.twoD() ? makeList<label>({0, 1}) : makeList<label>({0, 1, 2})
+    ),
     solvePressure_(solvePressure),
     compactPressure_(selectCompactPressure(solid, solvePressure)),
     displacementCoeffs_(displacementReconstruction().nCoefficients()),
@@ -1042,13 +1047,6 @@ Foam::compactVariationalState::compactVariationalState
 #endif
 {
     // Limits of the current implementation
-    if (!solid_.twoD())
-    {
-        FatalErrorInFunction
-            << compactVariationalReconstruction::typeName
-            << " currently requires 2-D mechanics" << abort(FatalError);
-    }
-
     if (solid_.highOrderJacobian())
     {
         FatalErrorInFunction
@@ -1147,16 +1145,17 @@ Foam::compactVariationalState::compactVariationalState
 
     if (solid_.solidModelDict().found("compactPreconditioner"))
     {
-        // Layout [D | a | (b) | (p)]: D (fields 0, 1) and the pressure
-        // (last field) are physical; everything in between is a coefficient
-        labelList physical({0, 1});
+        // Layout [D | a | (b) | (p)]: D (the first nComponents_ fields) and
+        // the pressure (last field) are physical; everything in between is a
+        // coefficient
+        labelList physical(components_);
         if (solvePressure_)
         {
             physical.append(blockSize_ - 1);
         }
         labelList coefficients;
         const label last = solvePressure_ ? blockSize_ - 1 : blockSize_;
-        for (label fieldI = 2; fieldI < last; ++fieldI)
+        for (label fieldI = nComponents_; fieldI < last; ++fieldI)
         {
             coefficients.append(fieldI);
         }
@@ -1284,15 +1283,16 @@ void Foam::compactVariationalState::extract
         return;
     }
 
-    // a_k occupies block fields 2(k+1) and 2(k+1)+1
+    // a_k occupies the nComponents_ block fields from
+    // displacementCoeffOffset(k)
     forAll(displacementCoeffs_, coeffI)
     {
         petsc_.ExtractFieldComponents<vector>
         (
             x,
             displacementCoeffs_[coeffI],
-            2*(coeffI + 1),
-            makeList<label>({0, 1})
+            displacementCoeffOffset(coeffI),
+            components_
         );
     }
 
@@ -1328,7 +1328,7 @@ void Foam::compactVariationalState::insert
         D.primitiveField(),
         x,
         0,
-        makeList<label>({0, 1})
+        components_
     );
 
     if (eliminate_)
@@ -1352,8 +1352,8 @@ void Foam::compactVariationalState::insert
         (
             displacementCoeffs_[coeffI],
             x,
-            2*(coeffI + 1),
-            makeList<label>({0, 1})
+            displacementCoeffOffset(coeffI),
+            components_
         );
     }
 
@@ -1445,8 +1445,8 @@ void Foam::compactVariationalState::addDisplacementRows
         (
             reconstructionResidual[coeffI],
             f,
-            2*(coeffI + 1),
-            makeList<label>({0, 1})
+            displacementCoeffOffset(coeffI),
+            components_
         );
     }
 
@@ -1561,7 +1561,10 @@ void Foam::compactVariationalState::insertMomentumJacobian
     approxMechanicsJ.relax();
     approxMechanicsJ *= 1.0/FRef_;
 
-    petsc_.InsertFvMatrixIntoPETScMatrix(approxMechanicsJ, jac, 0, 0, 2);
+    petsc_.InsertFvMatrixIntoPETScMatrix
+    (
+        approxMechanicsJ, jac, 0, 0, nComponents_
+    );
 }
 
 
@@ -1604,8 +1607,8 @@ Foam::label Foam::compactVariationalState::insertDisplacementCoeffJacobian
     (
         jac,
         displacementReconstruction(),
-        2,
-        2,
+        displacementCoeffOffset(0),
+        nComponents_,
         ERef_/FRef_,
         true
     );

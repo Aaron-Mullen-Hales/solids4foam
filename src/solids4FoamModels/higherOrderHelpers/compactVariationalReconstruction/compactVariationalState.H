@@ -31,10 +31,14 @@ Description
     of the face-jump functional of compactVariationalReconstruction must be
     zero. The PETSc cell block therefore looks like
 
-        [Dx Dy | a1x a1y ... aKx aKy | b1 ... bKp | p]
-         field 0-1   2 ... 2K+1        pressure     last field
-                                       coefficients
-                                       (optional)
+        [D | a1 ... aK | b1 ... bKp | p]
+                         pressure     last field
+                         coefficients
+                         (optional)
+
+    where D and every a_k have one scalar per displacement component: two
+    (x, y) on a 2-D mesh with z empty, three on a 3-D mesh. In 2-D this is
+    [Dx Dy | a1x a1y ... aKx aKy | b... | p].
 
     where a are the displacement coefficients and b the optional pressure
     coefficients (mixed formulation with a compact pressure reconstruction).
@@ -87,10 +91,14 @@ Description
                                     pressure reconstruction (default 0, off)
         compactPreconditioner { variant diag|lower|upper|full; }  optional
 
-    Currently 2-D and serial, static (no predictor), with the low-order
+    2-D (z empty) or 3-D; serial, static (no predictor), with the low-order
     preconditioning matrix (highOrderJacobian false).
 
-    Used by linGeomTotalDispSolid.
+    Used by linGeomTotalDispSolid (small strain, displacement-only or mixed)
+    and nonLinGeomTotalLagTotalDispSolid (finite strain, total Lagrangian,
+    displacement-only). The state depends only on the reconstruction, not
+    on the material or the kinematics: the solid model turns the gradients
+    it returns into stresses and momentum rows.
 
 SourceFiles
     compactVariationalState.C
@@ -127,6 +135,13 @@ class compactVariationalState
 
         //- PETSc helper of the solid model: vector/matrix insertion
         const foamPetscSnesHelper& petsc_;
+
+        //- Number of displacement components solved for: 2 (2-D, z
+        //  empty) or 3
+        const label nComponents_;
+
+        //- The displacement components solved for: (0 1) or (0 1 2)
+        const labelList components_;
 
         //- Mixed formulation: the pressure is an unknown
         const bool solvePressure_;
@@ -290,10 +305,28 @@ public:
                 return blockSize_;
             }
 
+            //- Number of displacement components: 2 or 3
+            label nComponents() const
+            {
+                return nComponents_;
+            }
+
+            //- The displacement components: (0 1) or (0 1 2)
+            const labelList& components() const
+            {
+                return components_;
+            }
+
+            //- Block index of the first scalar of a_k (k = 0, 1, ...)
+            label displacementCoeffOffset(const label coeffI) const
+            {
+                return nComponents_*(coeffI + 1);
+            }
+
             //- Block index of the first pressure coefficient b1
             label pressureCoeffOffset() const
             {
-                return 2*(displacementCoeffs_.size() + 1);
+                return nComponents_*(displacementCoeffs_.size() + 1);
             }
 
             //- True if the pressure has its own compact coefficients

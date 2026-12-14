@@ -90,8 +90,79 @@ scalar compactVariationalReconstruction::intPow
 }
 
 
+namespace
+{
+    // Index of the symmetric second-moment component for directions i <= j
+    // (XX XY XZ YY YZ ZZ) and of the third-moment component for i <= j <= k
+    // (xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz)
+    label symm2Index(const label i, const label j)
+    {
+        static const label idx[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
+        return idx[i][j];
+    }
+
+    label symm3Index(const label i, const label j, const label k)
+    {
+        label index = 0;
+        for (label a = 0; a < 3; ++a)
+        {
+            for (label b = a; b < 3; ++b)
+            {
+                for (label c = b; c < 3; ++c)
+                {
+                    if (a == i && b == j && c == k)
+                    {
+                        return index;
+                    }
+                    ++index;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Sorted direction list of the monomial x^m y^n z^l (m+n+l = 2 or 3)
+    labelList monomialDirections(const label m, const label n, const label l)
+    {
+        labelList dirs;
+        for (label i = 0; i < m; ++i) dirs.append(0);
+        for (label i = 0; i < n; ++i) dirs.append(1);
+        for (label i = 0; i < l; ++i) dirs.append(2);
+        return dirs;
+    }
+}
+
+
 void compactVariationalReconstruction::generateExponents()
 {
+    if (nD_ == 3)
+    {
+        // Graded order, lexicographically descending (m, n, l) within each
+        // degree: x, y, z, x^2, xy, xz, y^2, yz, z^2, ...
+        exponents_.setSize(nCoefficients_);
+        label index = 0;
+        for (label degree = 1; degree <= polynomialOrder_; ++degree)
+        {
+            for (label m = degree; m >= 0; --m)
+            {
+                for (label n = degree - m; n >= 0; --n)
+                {
+                    exponents_[index][0] = m;
+                    exponents_[index][1] = n;
+                    exponents_[index][2] = degree - m - n;
+                    ++index;
+                }
+            }
+        }
+        if (index != nCoefficients_)
+        {
+            FatalErrorInFunction
+                << "Generated " << index << " monomials but expected "
+                << nCoefficients_ << abort(FatalError);
+        }
+        return;
+    }
+
     // Graded order with the x power descending within each degree:
     // p=2: x, y, x^2, xy, y^2; p=3 appends x^3, x^2y, xy^2, y^3
     exponents_.setSize(nCoefficients_);
@@ -103,6 +174,7 @@ void compactVariationalReconstruction::generateExponents()
         {
             exponents_[index][0] = m;
             exponents_[index][1] = degree - m;
+            exponents_[index][2] = 0;
             ++index;
         }
     }
@@ -135,6 +207,48 @@ void compactVariationalReconstruction::calculateCellGeometry() const
     forAll(cells, cellI)
     {
         const labelList cellPointLabels(mesh_.cellPoints(cellI));
+
+        if (nD_ == 3)
+        {
+            boundBox bb(points, cellPointLabels, false);
+            const vector delta(0.5*bb.span());
+            if (cmptMin(delta) <= VSMALL)
+            {
+                FatalErrorInFunction
+                    << "Cell " << cellI << " has invalid half-widths "
+                    << delta << abort(FatalError);
+            }
+            halfWidths_[cellI] = delta;
+            basisList& moments = cellMoments_[cellI];
+            moments = Zero;
+            forAll(exponents_, coeffI)
+            {
+                const label m = exponents_[coeffI][0];
+                const label n = exponents_[coeffI][1];
+                const label l = exponents_[coeffI][2];
+                const scalar scaling =
+                    intPow(delta.x(), m)*intPow(delta.y(), n)
+                   *intPow(delta.z(), l);
+                const labelList dirs(monomialDirections(m, n, l));
+                if (dirs.size() == 2)
+                {
+                    moments[coeffI] =
+                        secondMoments[cellI].component
+                        (
+                            symm2Index(dirs[0], dirs[1])
+                        )/scaling;
+                }
+                else if (dirs.size() == 3)
+                {
+                    moments[coeffI] =
+                        (*thirdMomentsPtr)[cellI].component
+                        (
+                            symm3Index(dirs[0], dirs[1], dirs[2])
+                        )/scaling;
+                }
+            }
+            continue;
+        }
 
         scalar xMin = GREAT;
         scalar xMax = -GREAT;
@@ -241,7 +355,8 @@ compactVariationalReconstruction::compactVariationalReconstruction
 :
     leastSquaresScheme(mesh),
     polynomialOrder_(readLabel(dict.lookup("polynomialOrder"))),
-    nCoefficients_(nNonConstantMonomials(polynomialOrder_, 2)),
+    nD_(mesh.nGeometricD() == 3 ? 3 : 2),
+    nCoefficients_(nNonConstantMonomials(polynomialOrder_, nD_)),
     functionalLengthPower_
     (
         dict.lookupOrDefault<label>("functionalLengthPower", -1)
@@ -263,17 +378,31 @@ compactVariationalReconstruction::compactVariationalReconstruction
             << abort(FatalError);
     }
 
-    if (mesh.nGeometricD() != 2 || mesh.solutionD()[vector::Z] != -1)
+    if
+    (
+        mesh.nGeometricD() != 3
+     && (mesh.nGeometricD() != 2 || mesh.solutionD()[vector::Z] != -1)
+    )
     {
         FatalErrorInFunction
-            << typeName << " currently requires a 2-D mesh with z empty"
+            << typeName << " requires a 3-D mesh or a 2-D mesh with z empty"
             << abort(FatalError);
     }
 
+    // polynomialOrder 1 is not supported: with linear cell polynomials the
+    // face gradient (mean of the owner and neighbour gradients) vanishes for
+    // the odd-even (checkerboard) displacement mode, whose minimising
+    // coefficients alternate in sign, so the momentum rows do not see that
+    // mode and, without momentum stabilisation, the system is near-singular.
+    // Checked on the 3-D finite-strain MMS (2026-12-14): N5 error 18x that of
+    // the second-order scheme, no convergence on N10 and N15. From degree 2
+    // the quadratic terms give that mode a non-zero face gradient
     if (polynomialOrder_ < 2 || polynomialOrder_ > maxPolynomialOrder)
     {
         FatalErrorInFunction
-            << typeName << " currently supports polynomialOrder 2 or 3; "
+            << typeName << " currently supports polynomialOrder 2 or 3 "
+            << "(polynomialOrder 1 leaves the odd-even displacement mode "
+            << "without a face traction); "
             << "received " << polynomialOrder_ << abort(FatalError);
     }
 
@@ -313,12 +442,27 @@ compactVariationalReconstruction::basisValues
     const point& x
 ) const
 {
-    const vector& c = mesh_.C()[cellI];
+    const vector& c = mechanicsQuadrature_.quadratureCentroids()[cellI];
     const scalar deltaX = (x.x() - c.x())/halfWidths_[cellI].x();
     const scalar deltaY = (x.y() - c.y())/halfWidths_[cellI].y();
     const basisList& moments = cellMoments_[cellI];
 
     basisList phi(Zero);
+
+    if (nD_ == 3)
+    {
+        const scalar deltaZ = (x.z() - c.z())/halfWidths_[cellI].z();
+        forAll(exponents_, coeffI)
+        {
+            phi[coeffI] =
+                intPow(deltaX, exponents_[coeffI][0])
+               *intPow(deltaY, exponents_[coeffI][1])
+               *intPow(deltaZ, exponents_[coeffI][2])
+              - moments[coeffI];
+        }
+        return phi;
+    }
+
     forAll(exponents_, coeffI)
     {
         phi[coeffI] =
@@ -347,7 +491,7 @@ compactVariationalReconstruction::basisRows
             << abort(FatalError);
     }
 
-    const vector& c = mesh_.C()[cellI];
+    const vector& c = mechanicsQuadrature_.quadratureCentroids()[cellI];
     const scalar scaleX = halfWidths_[cellI].x();
     const scalar scaleY = halfWidths_[cellI].y();
     const scalar deltaX = (x.x() - c.x())/scaleX;
@@ -370,6 +514,47 @@ compactVariationalReconstruction::basisRows
     for (label r = 1; r <= polynomialOrder_; ++r)
     {
         dPowerOverFactorial *= d/scalar(r);
+
+        if (nD_ == 3)
+        {
+            // d^r/dn^r = sum_{a+b+c=r} r!/(a! b! c!) n_x^a n_y^b n_z^c
+            //            d^r/(dx^a dy^b dz^c)
+            const scalar scaleZ = halfWidths_[cellI].z();
+            const scalar deltaZ = (x.z() - c.z())/scaleZ;
+            forAll(exponents_, coeffI)
+            {
+                const label m = exponents_[coeffI][0];
+                const label n_ = exponents_[coeffI][1];
+                const label l = exponents_[coeffI][2];
+                scalar derivative = 0.0;
+                for (label a = 0; a <= min(r, m); ++a)
+                {
+                    for (label b = 0; b <= min(r - a, n_); ++b)
+                    {
+                        const label cc = r - a - b;
+                        if (cc > l)
+                        {
+                            continue;
+                        }
+                        const scalar multinomial =
+                            fallingFactorial(r, r)
+                           /(fallingFactorial(a, a)*fallingFactorial(b, b)
+                            *fallingFactorial(cc, cc));
+                        derivative +=
+                            multinomial
+                           *intPow(n.x(), a)*intPow(n.y(), b)*intPow(n.z(), cc)
+                           *fallingFactorial(m, a)*fallingFactorial(n_, b)
+                           *fallingFactorial(l, cc)
+                           *intPow(deltaX, m - a)*intPow(deltaY, n_ - b)
+                           *intPow(deltaZ, l - cc)
+                           /(intPow(scaleX, a)*intPow(scaleY, b)
+                            *intPow(scaleZ, cc));
+                    }
+                }
+                rows.row[r][coeffI] = dPowerOverFactorial*derivative;
+            }
+            continue;
+        }
 
         forAll(exponents_, coeffI)
         {
@@ -464,7 +649,7 @@ tensor compactVariationalReconstruction::polynomialGradient
             << abort(FatalError);
     }
 
-    const vector& c = mesh_.C()[cellI];
+    const vector& c = mechanicsQuadrature_.quadratureCentroids()[cellI];
     const scalar scaleX = halfWidths_[cellI].x();
     const scalar scaleY = halfWidths_[cellI].y();
     const scalar deltaX = (x.x() - c.x())/scaleX;
@@ -472,6 +657,37 @@ tensor compactVariationalReconstruction::polynomialGradient
 
     vector duDx = vector::zero;
     vector duDy = vector::zero;
+
+    if (nD_ == 3)
+    {
+        const scalar scaleZ = halfWidths_[cellI].z();
+        const scalar deltaZ = (x.z() - c.z())/scaleZ;
+        vector duDz = vector::zero;
+        forAll(exponents_, coeffI)
+        {
+            const label m = exponents_[coeffI][0];
+            const label n = exponents_[coeffI][1];
+            const label l = exponents_[coeffI][2];
+            const vector& a = coefficients[coeffI][cellI];
+            if (m > 0)
+            {
+                duDx += a*scalar(m)*intPow(deltaX, m - 1)*intPow(deltaY, n)
+                   *intPow(deltaZ, l)/scaleX;
+            }
+            if (n > 0)
+            {
+                duDy += a*scalar(n)*intPow(deltaX, m)*intPow(deltaY, n - 1)
+                   *intPow(deltaZ, l)/scaleY;
+            }
+            if (l > 0)
+            {
+                duDz += a*scalar(l)*intPow(deltaX, m)*intPow(deltaY, n)
+                   *intPow(deltaZ, l - 1)/scaleZ;
+            }
+        }
+        // (grad D)_ij = d_i D_j: rows are the derivative directions
+        return tensor(duDx, duDy, duDz);
+    }
 
     forAll(exponents_, coeffI)
     {
@@ -572,7 +788,7 @@ void compactVariationalReconstruction::cellGradients
         (
             coefficients,
             cellI,
-            mesh_.C()[cellI]
+            mechanicsQuadrature_.quadratureCentroids()[cellI]
         );
     }
 }
@@ -582,28 +798,33 @@ scalar compactVariationalReconstruction::monomialMean
 (
     const label cellI,
     const label m,
-    const label n
+    const label n,
+    const label l
 ) const
 {
-    if (m < 0 || n < 0)
+    if (m < 0 || n < 0 || l < 0)
     {
         return 0.0;
     }
 
-    if (m + n == 0)
+    if (m + n + l == 0)
     {
         return 1.0;
     }
 
-    if (m + n == 1)
+    if (m + n + l == 1)
     {
-        // mesh.C() is the volume centroid
+        // the expansion centre is the centroid of the quadrature region
         return 0.0;
     }
 
     forAll(exponents_, coeffI)
     {
-        if (exponents_[coeffI][0] == m && exponents_[coeffI][1] == n)
+        if
+        (
+            exponents_[coeffI][0] == m && exponents_[coeffI][1] == n
+         && exponents_[coeffI][2] == l
+        )
         {
             return cellMoments_[cellI][coeffI];
         }
@@ -635,6 +856,32 @@ tensor compactVariationalReconstruction::cellAverageGradient
 
     vector duDx = vector::zero;
     vector duDy = vector::zero;
+
+    if (nD_ == 3)
+    {
+        const scalar scaleZ = halfWidths_[cellI].z();
+        vector duDz = vector::zero;
+        forAll(exponents_, coeffI)
+        {
+            const label m = exponents_[coeffI][0];
+            const label n = exponents_[coeffI][1];
+            const label l = exponents_[coeffI][2];
+            const vector& a = coefficients[coeffI][cellI];
+            if (m > 0)
+            {
+                duDx += a*scalar(m)*monomialMean(cellI, m - 1, n, l)/scaleX;
+            }
+            if (n > 0)
+            {
+                duDy += a*scalar(n)*monomialMean(cellI, m, n - 1, l)/scaleY;
+            }
+            if (l > 0)
+            {
+                duDz += a*scalar(l)*monomialMean(cellI, m, n, l - 1)/scaleZ;
+            }
+        }
+        return tensor(duDx, duDy, duDz);
+    }
 
     // mean(d/dx delta_x^m delta_y^n) = m mean(delta_x^(m-1) delta_y^n)/Dx:
     // the constant shift of the zero-mean basis has no gradient

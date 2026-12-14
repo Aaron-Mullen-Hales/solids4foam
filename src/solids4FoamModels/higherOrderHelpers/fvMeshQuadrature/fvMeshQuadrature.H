@@ -103,6 +103,19 @@ private:
         //- Face quadrature points weights
         mutable autoPtr<CompactListList<scalar>> faceQuadWeightsPtr_;
 
+        //- Unit normal at each face quadrature point: the normal of the
+        //  sub-triangle holding the point (3-D), so that sum_q w_q n_q is
+        //  the area vector of the triangulated face and the discrete
+        //  divergence theorem holds on non-planar faces. On planar faces it
+        //  equals the face unit normal
+        mutable autoPtr<CompactListList<vector>> faceQuadNormalsPtr_;
+
+        //- Volume and centroid of each cell quadrature region (the region
+        //  bounded by the triangulated faces), built on first use. They equal
+        //  mesh.V() and mesh.C() for cells with planar faces
+        mutable autoPtr<scalarField> quadVolumesPtr_;
+        mutable autoPtr<vectorField> quadCentroidsPtr_;
+
         //- Processor-face points and weights use the same order on both sides
         mutable bool processorFaceQuadratureSynchronised_;
 
@@ -199,6 +212,18 @@ public:
 
             //- Return the face quadrature weights.
             const CompactListList<scalar>& faceQuadWeights() const;
+
+            //- Unit normal at each face quadrature point
+            const CompactListList<vector>& faceQuadNormals() const;
+
+            //- Volume of the cell quadrature region: the sum of the cell
+            //  weights (equal to mesh.V() for planar faces)
+            const scalarField& quadratureVolumes() const;
+
+            //- Centroid of the cell quadrature region (equal to mesh.C() for
+            //  planar faces). The cell-average reconstructions expand about
+            //  it, so that the first moments of every cell vanish
+            const vectorField& quadratureCentroids() const;
 
             //- Return the face quadrature points.
             const CompactListList<point>& faceQuadPoints() const;
