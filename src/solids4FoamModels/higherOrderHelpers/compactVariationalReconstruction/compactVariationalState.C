@@ -658,6 +658,31 @@ void Foam::compactVariationalState::updateCoefficientFields()
 }
 
 
+Foam::dictionary Foam::compactVariationalState::coefficientSolverControls()
+const
+{
+    // compactCoefficientSolver of the solid model, plus the name of the
+    // PETSc options file of the outer solve (method petsc reads its options
+    // from the same place as the outer solve)
+    dictionary controls
+    (
+        solid_.solidModelDict().subOrEmptyDict("compactCoefficientSolver")
+    );
+    if (!controls.found("optionsFile"))
+    {
+        controls.add
+        (
+            "optionsFile",
+            solid_.solidModelDict().lookupOrDefault<fileName>
+            (
+                "optionsFile", "petscOptions"
+            )
+        );
+    }
+    return controls;
+}
+
+
 void Foam::compactVariationalState::buildCoefficientSolvers()
 {
     const fvMesh& mesh = solid_.mesh();
@@ -692,10 +717,7 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
                 displacementReconstruction(),
                 prescribed,
                 "displacement",
-                solid_.solidModelDict().subOrEmptyDict
-                (
-                    "compactCoefficientSolver"
-                )
+                coefficientSolverControls()
             )
         );
         processMemory::report("displacement coefficient matrix assembled");
@@ -770,7 +792,7 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
             pressureReconstruction(),
             boolList(mesh.boundary().size(), false),
             "pressure",
-            solid_.solidModelDict().subOrEmptyDict("compactCoefficientSolver")
+            coefficientSolverControls()
         )
     );
 
@@ -973,6 +995,7 @@ void Foam::compactVariationalState::report() const
     label n = 0;
     scalar worst = 0;
     bool iterative = false;
+    word method = "direct";
     label iterations = 0;
     label maxIterations = 0;
     label notConverged = 0;
@@ -991,6 +1014,7 @@ void Foam::compactVariationalState::report() const
             n += s->nSolves();
             worst = max(worst, s->maxRelativeResidual());
             iterative = iterative || s->iterative();
+            method = s->method();
             iterations += s->nIterations();
             maxIterations = max(maxIterations, s->maxIterations());
             notConverged += s->nNotConverged();
@@ -1004,7 +1028,7 @@ void Foam::compactVariationalState::report() const
         << " s, max relative solve residual = " << worst << endl;
 
     Info<< "Compact coefficient elimination: "
-        << (iterative ? "iterative" : "direct") << " solve, matrix and "
+        << method << " solve, matrix and "
         << (iterative ? "preconditioner" : "factor") << " storage "
         << storage/1048576.0 << " MB";
     if (iterative)

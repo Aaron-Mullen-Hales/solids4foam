@@ -246,6 +246,10 @@ class compactVariationalState
         //- Copy a and b into the registered output fields
         void updateCoefficientFields();
 
+        //- Controls of the coefficient solvers (compactCoefficientSolver
+        //  of the solid model, plus optionsFile)
+        dictionary coefficientSolverControls() const;
+
         //- Assemble and factorise the coefficient matrices, and check them
         //  against the residual implementation (eliminated only)
         void buildCoefficientSolvers();

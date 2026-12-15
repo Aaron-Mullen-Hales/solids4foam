@@ -19,10 +19,19 @@ License
 
 #include "compactCoefficientSolver.H"
 #include "emptyFvPatch.H"
+#include "IFstream.H"
+#include "OFstream.H"
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
 #include <chrono>
+#include <cstdlib>
 #include <vector>
+
+#ifdef USE_PETSC
+    #include <petscksp.h>
+    #include "petscErrorHandling.H"
+    #include "petscUtils.H"
+#endif
 
 // * * * * * * * * * * * * * * * Private types * * * * * * * * * * * * * * * //
 
@@ -59,6 +68,41 @@ struct Foam::compactCoefficientSolver::linearSystem
     //- Face addressing
     labelList owner;
     labelList neighbour;
+
+#ifdef USE_PETSC
+    // PETSc method (compactCoefficientSolver { method petsc; })
+
+    //- The matrix A (SeqBAIJ, block size nCoeff)
+    Mat pA = nullptr;
+
+    //- Conjugate gradients with point-block Jacobi (by default)
+    KSP ksp = nullptr;
+
+    //- Options database of the KSP (prefix compact_<name>_coeff_)
+    PetscOptions options = nullptr;
+
+    //- Work vectors: right-hand side, solution, residual, correction
+    Vec b = nullptr;
+    Vec x = nullptr;
+    Vec r = nullptr;
+    Vec dx = nullptr;
+
+    ~linearSystem()
+    {
+        PetscBool finalised = PETSC_FALSE;
+        PetscFinalized(&finalised);
+        if (!finalised)
+        {
+            if (ksp) KSPDestroy(&ksp);
+            if (pA) MatDestroy(&pA);
+            if (b) VecDestroy(&b);
+            if (x) VecDestroy(&x);
+            if (r) VecDestroy(&r);
+            if (dx) VecDestroy(&dx);
+            if (options) PetscOptionsDestroy(&options);
+        }
+    }
+#endif
 };
 
 
@@ -73,21 +117,31 @@ namespace
         ).count();
     }
 
-    // method direct | iterative of the compactCoefficientSolver controls
-    bool readIterative(const Foam::dictionary& controls)
+    // method direct | iterative | petsc of the compactCoefficientSolver
+    // controls
+    Foam::word readMethod(const Foam::dictionary& controls)
     {
         const Foam::word method =
             controls.lookupOrDefault<Foam::word>("method", "direct");
 
-        if (method != "direct" && method != "iterative")
+        if (method != "direct" && method != "iterative" && method != "petsc")
         {
             FatalErrorInFunction
                 << "compactCoefficientSolver method " << method
-                << " unknown. Valid methods are direct and iterative"
+                << " unknown. Valid methods are direct, iterative and petsc"
                 << Foam::abort(Foam::FatalError);
         }
 
-        return method == "iterative";
+#ifndef USE_PETSC
+        if (method == "petsc")
+        {
+            FatalErrorInFunction
+                << "compactCoefficientSolver method petsc: solids4foam was "
+                << "built without PETSc" << Foam::abort(Foam::FatalError);
+        }
+#endif
+
+        return method;
     }
 
     double vectorDot(const std::vector<double>& a, const std::vector<double>& b)
@@ -121,7 +175,10 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     nSolves_(0),
     solveSeconds_(0),
     maxRelativeResidual_(0),
-    iterative_(readIterative(controls)),
+    controls_(controls),
+    method_(readMethod(controls)),
+    iterative_(method_ == "iterative"),
+    petsc_(method_ == "petsc"),
     tolerance_(controls.lookupOrDefault<scalar>("tolerance", 1e-14)),
     maxIter_(controls.lookupOrDefault<label>("maxIter", 1000)),
     nIterations_(0),
@@ -149,7 +206,50 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
 
     std::vector<Eigen::Triplet<double>>& triplets = systemPtr_->triplets;
 
-    if (iterative_)
+    if (petsc_)
+    {
+#ifdef USE_PETSC
+        // Blocks go straight into a preallocated SeqBAIJ matrix: one block
+        // per cell plus one per internal face of the cell
+        PetscBool initialised = PETSC_FALSE;
+        PetscInitialized(&initialised);
+        if (!initialised)
+        {
+            AssertPETSc(PetscInitialize(NULL, NULL, NULL, NULL));
+        }
+
+        if (Pstream::parRun())
+        {
+            FatalErrorInFunction
+                << "compactCoefficientSolver method petsc is serial only"
+                << abort(FatalError);
+        }
+
+        std::vector<PetscInt> nnz(nCells_, 1);
+        for (label faceI = 0; faceI < mesh.nInternalFaces(); ++faceI)
+        {
+            ++nnz[owner[faceI]];
+            ++nnz[neighbour[faceI]];
+        }
+
+        AssertPETSc
+        (
+            MatCreateSeqBAIJ
+            (
+                PETSC_COMM_SELF, n, size(), size(), 0, nnz.data(),
+                &systemPtr_->pA
+            )
+        );
+        AssertPETSc
+        (
+            MatSetOption
+            (
+                systemPtr_->pA, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE
+            )
+        );
+#endif
+    }
+    else if (iterative_)
     {
         // Block storage only: no triplets, no global matrix
         const size_t nn = size_t(n)*size_t(n);
@@ -166,8 +266,8 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
         );
     }
 
-    // Iterative method: largest |A_NP - A_PN^T|, relative to the largest
-    // entry (the block storage relies on the symmetry of A)
+    // Iterative and PETSc methods: largest |A_NP - A_PN^T|, relative to the
+    // largest entry (both store or insert A_PN^T as A_NP)
     scalar asymmetry = 0;
     scalar largest = 0;
 
@@ -239,7 +339,27 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
             }
         }
 
-        if (iterative_)
+        if (petsc_)
+        {
+            // A_NP = A_PN^T (checked below), so the matrix is exactly
+            // symmetric, as conjugate gradients assume
+            List<scalar> APNT(n*n);
+            for (label i = 0; i < n; ++i)
+            {
+                for (label j = 0; j < n; ++j)
+                {
+                    APNT[j*n + i] = APN[i*n + j];
+                    asymmetry =
+                        max(asymmetry, mag(ANP[j*n + i] - APN[i*n + j]));
+                    largest = max(largest, mag(APN[i*n + j]));
+                }
+            }
+            addPetscBlock(cellP, cellP, APP.cdata());
+            addPetscBlock(cellP, cellN, APN.cdata());
+            addPetscBlock(cellN, cellP, APNT.cdata());
+            addPetscBlock(cellN, cellN, ANN.cdata());
+        }
+        else if (iterative_)
         {
             addDiagonalBlock(cellP, APP);
             addDiagonalBlock(cellN, ANN);
@@ -265,13 +385,13 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
         }
     }
 
-    if (iterative_ && asymmetry > 1e-12*max(largest, VSMALL))
+    if ((iterative_ || petsc_) && asymmetry > 1e-12*max(largest, VSMALL))
     {
         FatalErrorInFunction
             << "The " << name_ << " coefficient matrix is not symmetric "
             << "(largest |A_NP - A_PN^T| = " << asymmetry << ", largest "
-            << "entry " << largest << "): the iterative method needs "
-            << "symmetry" << abort(FatalError);
+            << "entry " << largest << "): the " << method_ << " method "
+            << "needs symmetry" << abort(FatalError);
     }
 
     // Boundary faces of prescribed-value patches: jump between the cell
@@ -310,7 +430,11 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
                 }
             }
 
-            if (iterative_)
+            if (petsc_)
+            {
+                addPetscBlock(cellP, cellP, APP.cdata());
+            }
+            else if (iterative_)
             {
                 addDiagonalBlock(cellP, APP);
             }
@@ -340,6 +464,42 @@ Foam::scalar Foam::compactCoefficientSolver::solveComponent
 ) const
 {
     const linearSystem& sys = *systemPtr_;
+
+#ifdef USE_PETSC
+    if (petsc_)
+    {
+        // b = -r, cell by cell (the block rows of the BAIJ matrix)
+        PetscScalar* bv = nullptr;
+        AssertPETSc(VecGetArray(sys.b, &bv));
+        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+        {
+            const scalarField& rc = r[coeffI];
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                bv[index(cellI, coeffI)] = -rc[cellI];
+            }
+        }
+        AssertPETSc(VecRestoreArray(sys.b, &bv));
+
+        const scalar relative = solvePetsc(nSolves_);
+
+        const PetscScalar* xv = nullptr;
+        AssertPETSc(VecGetArrayRead(sys.x, &xv));
+        c.setSize(nCoeff_);
+        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+        {
+            scalarField& cc = c[coeffI];
+            cc.setSize(nCells_);
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                cc[cellI] = xv[index(cellI, coeffI)];
+            }
+        }
+        AssertPETSc(VecRestoreArrayRead(sys.x, &xv));
+
+        return relative;
+    }
+#endif
 
     Eigen::VectorXd rhs(size());
     for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
@@ -431,6 +591,21 @@ void Foam::compactCoefficientSolver::addCellOuterProduct
 
     const auto start = std::chrono::steady_clock::now();
 
+    if (petsc_)
+    {
+        List<scalar> block(nCoeff_*nCoeff_);
+        for (label i = 0; i < nCoeff_; ++i)
+        {
+            for (label j = 0; j < nCoeff_; ++j)
+            {
+                block[i*nCoeff_ + j] = factor*phi[i]*phi[j];
+            }
+        }
+        addPetscBlock(cellI, cellI, block.cdata());
+        setupSeconds_ += secondsSince(start);
+        return;
+    }
+
     for (label i = 0; i < nCoeff_; ++i)
     {
         for (label j = 0; j < nCoeff_; ++j)
@@ -468,6 +643,25 @@ void Foam::compactCoefficientSolver::factorise()
     }
 
     const auto start = std::chrono::steady_clock::now();
+
+    if (petsc_)
+    {
+        setUpPetsc();
+        sys.factorised = true;
+        setupSeconds_ += secondsSince(start);
+
+        Info<< "    " << name_ << " coefficient matrix: " << size()
+            << " unknowns (" << nCells_ << " cells x " << nCoeff_
+            << "), " << matrixNonZeros() << " non-zeros, PETSc solve "
+            << "(SeqBAIJ block size " << nCoeff_ << ", matrix + "
+            << "preconditioner + work vectors " << storageBytes()/1048576.0
+            << " MB; KSP options prefix compact_" << name_ << "_coeff_, "
+            << "tolerance " << tolerance_ << " on the true unpreconditioned "
+            << "residual, maxIter " << maxIter_ << "), assembly + setup "
+            << setupSeconds_ << " s" << endl;
+
+        return;
+    }
 
     if (iterative_)
     {
@@ -587,6 +781,44 @@ void Foam::compactCoefficientSolver::apply
 {
     const linearSystem& sys = *systemPtr_;
 
+#ifdef USE_PETSC
+    if (petsc_)
+    {
+        if (!sys.factorised)
+        {
+            FatalErrorInFunction
+                << "apply() before factorise() with method petsc"
+                << abort(FatalError);
+        }
+
+        PetscScalar* v = nullptr;
+        AssertPETSc(VecGetArray(sys.dx, &v));
+        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+        {
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                v[index(cellI, coeffI)] = c[coeffI][cellI];
+            }
+        }
+        AssertPETSc(VecRestoreArray(sys.dx, &v));
+        AssertPETSc(MatMult(sys.pA, sys.dx, sys.r));
+
+        const PetscScalar* y = nullptr;
+        AssertPETSc(VecGetArrayRead(sys.r, &y));
+        result.setSize(nCoeff_);
+        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+        {
+            result[coeffI].setSize(nCells_);
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                result[coeffI][cellI] = y[index(cellI, coeffI)];
+            }
+        }
+        AssertPETSc(VecRestoreArrayRead(sys.r, &y));
+        return;
+    }
+#endif
+
     Eigen::VectorXd x(size());
     for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
     {
@@ -674,6 +906,30 @@ void Foam::compactCoefficientSolver::solve
     }
 
     solveSeconds_ += secondsSince(start);
+
+    // Optional dump of the coefficients, for comparing the methods
+    static const char* dumpFile = std::getenv("S4F_COMPACT_COEFF_DUMP");
+    if (dumpFile && name_ == "displacement")
+    {
+        std::vector<double> out;
+        out.reserve(size_t(size())*components.size());
+        for (label cellI = 0; cellI < nCells_; ++cellI)
+        {
+            for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+            {
+                forAll(components, i)
+                {
+                    out.push_back(c[coeffI][cellI][components[i]]);
+                }
+            }
+        }
+        FILE* f = std::fopen(dumpFile, "wb");
+        if (f)
+        {
+            std::fwrite(out.data(), sizeof(double), out.size(), f);
+            std::fclose(f);
+        }
+    }
 }
 
 
@@ -702,6 +958,15 @@ Foam::scalar Foam::compactCoefficientSolver::checkAgainst
 
 Foam::label Foam::compactCoefficientSolver::matrixNonZeros() const
 {
+#ifdef USE_PETSC
+    if (petsc_)
+    {
+        MatInfo info;
+        AssertPETSc(MatGetInfo(systemPtr_->pA, MAT_LOCAL, &info));
+        return label(info.nz_used);
+    }
+#endif
+
     if (iterative_)
     {
         return
@@ -717,7 +982,7 @@ Foam::label Foam::compactCoefficientSolver::matrixNonZeros() const
 
 Foam::label Foam::compactCoefficientSolver::factorNonZeros() const
 {
-    if (iterative_)
+    if (iterative_ || petsc_)
     {
         return 0;
     }
@@ -732,6 +997,23 @@ Foam::label Foam::compactCoefficientSolver::factorNonZeros() const
 double Foam::compactCoefficientSolver::storageBytes() const
 {
     const linearSystem& sys = *systemPtr_;
+
+#ifdef USE_PETSC
+    if (petsc_)
+    {
+        // SeqBAIJ: values and one column index per block, row pointers;
+        // pbjacobi: the inverse of every diagonal block (kept by the
+        // matrix); four work vectors
+        MatInfo info;
+        AssertPETSc(MatGetInfo(sys.pA, MAT_LOCAL, &info));
+        const double nn = double(nCoeff_)*nCoeff_;
+        return
+            sizeof(PetscScalar)*info.nz_allocated
+          + sizeof(PetscInt)*(info.nz_allocated/nn + 2.0*(nCells_ + 1))
+          + (sys.factorised ? sizeof(PetscScalar)*nn*nCells_ : 0.0)
+          + 4.0*sizeof(PetscScalar)*size();
+    }
+#endif
 
     if (iterative_)
     {
@@ -906,6 +1188,213 @@ Foam::label Foam::compactCoefficientSolver::conjugateGradient
     return iter;
 }
 
+
+void Foam::compactCoefficientSolver::addPetscBlock
+(
+    const label rowCell,
+    const label colCell,
+    const double* block
+)
+{
+#ifdef USE_PETSC
+    const PetscInt row = rowCell;
+    const PetscInt col = colCell;
+    AssertPETSc
+    (
+        MatSetValuesBlocked(systemPtr_->pA, 1, &row, 1, &col, block, ADD_VALUES)
+    );
+#endif
+}
+
+
+void Foam::compactCoefficientSolver::setUpPetsc()
+{
+#ifdef USE_PETSC
+    linearSystem& sys = *systemPtr_;
+
+    AssertPETSc(MatAssemblyBegin(sys.pA, MAT_FINAL_ASSEMBLY));
+    AssertPETSc(MatAssemblyEnd(sys.pA, MAT_FINAL_ASSEMBLY));
+    AssertPETSc(MatSetOption(sys.pA, MAT_SYMMETRIC, PETSC_TRUE));
+    AssertPETSc(MatSetOption(sys.pA, MAT_SYMMETRY_ETERNAL, PETSC_TRUE));
+
+    // Options of this KSP: its own database, filled from the options of
+    // the outer solve (fvSolution solvers/D options when solver petsc, else
+    // the optionsFile) and from compactCoefficientSolver/petscOptions. Only
+    // keys with the prefix compact_<name>_coeff_ are read by this KSP
+    const word prefix = "compact_" + name_ + "_coeff_";
+    AssertPETSc(PetscOptionsCreate(&sys.options));
+
+    const fvMesh& mesh = reconstruction_.mesh();
+    bool outerFromDict = false;
+#ifdef OPENFOAM_COM
+    if (mesh.solversDict().found("D"))
+    {
+        const dictionary& d = mesh.solverDict("D");
+        if (d.lookupOrDefault<word>("solver", "none") == "petsc")
+        {
+            AssertPETSc(PetscOptionsPush(sys.options));
+            PetscUtils::setFlags("", d.subOrEmptyDict("options"));
+            AssertPETSc(PetscOptionsPop());
+            outerFromDict = true;
+        }
+    }
+#endif
+    if (!outerFromDict)
+    {
+        fileName optionsFile =
+            controls_.lookupOrDefault<fileName>("optionsFile", "petscOptions");
+        optionsFile.expand();
+        if (IFstream(optionsFile).good())
+        {
+            AssertPETSc
+            (
+                PetscOptionsInsertFile
+                (
+                    PETSC_COMM_SELF, sys.options, optionsFile.c_str(),
+                    PETSC_FALSE
+                )
+            );
+        }
+    }
+    if (controls_.found("petscOptions"))
+    {
+        AssertPETSc(PetscOptionsPush(sys.options));
+        PetscUtils::setFlags(prefix, controls_.subDict("petscOptions"));
+        AssertPETSc(PetscOptionsPop());
+    }
+
+    AssertPETSc(KSPCreate(PETSC_COMM_SELF, &sys.ksp));
+    AssertPETSc(PetscObjectSetOptions((PetscObject)sys.ksp, sys.options));
+    AssertPETSc(KSPSetOptionsPrefix(sys.ksp, prefix.c_str()));
+    AssertPETSc(KSPSetOperators(sys.ksp, sys.pA, sys.pA));
+    AssertPETSc(KSPSetType(sys.ksp, KSPCG));
+    PC pc;
+    AssertPETSc(KSPGetPC(sys.ksp, &pc));
+    AssertPETSc(PetscObjectSetOptions((PetscObject)pc, sys.options));
+    AssertPETSc(PCSetType(pc, PCPBJACOBI));
+    AssertPETSc(KSPSetNormType(sys.ksp, KSP_NORM_UNPRECONDITIONED));
+    AssertPETSc(KSPSetInitialGuessNonzero(sys.ksp, PETSC_FALSE));
+    AssertPETSc(KSPSetFromOptions(sys.ksp));
+
+    // tolerance and maxIter are those of compactCoefficientSolver (set per
+    // solve, solvePetsc); the residual norm must be the unpreconditioned one
+    KSPNormType normType;
+    AssertPETSc(KSPGetNormType(sys.ksp, &normType));
+    if (normType != KSP_NORM_UNPRECONDITIONED)
+    {
+        FatalErrorInFunction
+            << "compactCoefficientSolver method petsc: the KSP options give "
+            << "a residual norm other than unpreconditioned ("
+            << KSPNormTypes[normType] << "); the tolerance is defined on the "
+            << "unpreconditioned residual" << abort(FatalError);
+    }
+
+    AssertPETSc(MatCreateVecs(sys.pA, &sys.x, &sys.b));
+    AssertPETSc(VecDuplicate(sys.b, &sys.r));
+    AssertPETSc(VecDuplicate(sys.b, &sys.dx));
+
+    // Preconditioner set-up once (pbjacobi inverts the diagonal blocks)
+    AssertPETSc(KSPSetUp(sys.ksp));
+
+    KSPType kspType;
+    PCType pcType;
+    AssertPETSc(KSPGetType(sys.ksp, &kspType));
+    AssertPETSc(PCGetType(pc, &pcType));
+    Info<< "    " << name_ << " coefficient solve: PETSc KSP " << kspType
+        << ", PC " << pcType << ", norm " << KSPNormTypes[normType]
+        << ", prefix " << prefix << endl;
+#endif
+}
+
+
+Foam::scalar Foam::compactCoefficientSolver::solvePetsc
+(
+    const label component
+) const
+{
+#ifdef USE_PETSC
+    const linearSystem& sys = *systemPtr_;
+
+    PetscReal bNorm = 0;
+    AssertPETSc(VecNorm(sys.b, NORM_2, &bNorm));
+    AssertPETSc(VecSet(sys.x, 0.0));
+    if (bNorm == 0)
+    {
+        return 0;
+    }
+
+    // From zero: |b - A x| <= tolerance |b| on the unpreconditioned
+    // residual (absolute tolerance tolerance*|b|, so the same test applies
+    // to the correction solves). Then the true residual, recomputed; a
+    // correction solve on it if needed (at most twice)
+    const PetscReal target = tolerance_*bNorm;
+    PetscReal rNorm = bNorm;
+    label iterations = 0;
+    KSPConvergedReason reason = KSP_CONVERGED_ITERATING;
+    label round = 0;
+
+    for (; round < 3 && rNorm > target && iterations < maxIter_; ++round)
+    {
+        AssertPETSc
+        (
+            KSPSetTolerances
+            (
+                sys.ksp, 0.0, target, PETSC_DEFAULT, maxIter_ - iterations
+            )
+        );
+
+        if (round == 0)
+        {
+            AssertPETSc(KSPSolve(sys.ksp, sys.b, sys.x));
+        }
+        else
+        {
+            AssertPETSc(KSPSolve(sys.ksp, sys.r, sys.dx));
+            AssertPETSc(VecAXPY(sys.x, 1.0, sys.dx));
+        }
+
+        PetscInt its = 0;
+        AssertPETSc(KSPGetIterationNumber(sys.ksp, &its));
+        AssertPETSc(KSPGetConvergedReason(sys.ksp, &reason));
+        iterations += its;
+
+        if (reason < 0 && reason != KSP_DIVERGED_ITS)
+        {
+            FatalErrorInFunction
+                << "The PETSc solve of the " << name_ << " coefficients "
+                << "(solve " << component << ") failed: "
+                << KSPConvergedReasons[reason] << " after " << its
+                << " iterations" << abort(FatalError);
+        }
+
+        // True residual r = b - A x
+        AssertPETSc(MatMult(sys.pA, sys.x, sys.r));
+        AssertPETSc(VecAYPX(sys.r, -1.0, sys.b));
+        AssertPETSc(VecNorm(sys.r, NORM_2, &rNorm));
+    }
+
+    nIterations_ += iterations;
+    maxIterations_ = max(maxIterations_, iterations);
+
+    const scalar relative = rNorm/bNorm;
+    if (rNorm > target)
+    {
+        ++nNotConverged_;
+        FatalErrorInFunction
+            << "The PETSc solve of the " << name_ << " coefficients (solve "
+            << component << ") did not reach the tolerance: true relative "
+            << "residual " << relative << " > " << tolerance_ << " after "
+            << iterations << " iterations in " << round << " rounds (last "
+            << "KSP reason " << KSPConvergedReasons[reason] << "). Raise "
+            << "maxIter or change the solver (options prefix compact_"
+            << name_ << "_coeff_)" << abort(FatalError);
+    }
+
+    return relative;
+#else
+    return 0;
+#endif
+}
 
 
 // ************************************************************************* //

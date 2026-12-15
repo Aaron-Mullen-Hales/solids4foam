@@ -76,7 +76,39 @@ Description
                             1e-14) or after maxIter iterations (default
                             1000), so the result does not depend on earlier
                             solves.
-    Both methods solve the same equations; only the algebra differs.
+        method petsc;       the same conjugate gradients from PETSc: KSP
+                            (default type cg) with point-block Jacobi
+                            (pbjacobi, one nCoeff x nCoeff block per cell)
+                            on a SeqBAIJ matrix of block size nCoeff. The
+                            blocks are inserted straight into the PETSc
+                            matrix, with no other copy. SeqBAIJ stores both
+                            face blocks (owner-neighbour and its transpose),
+                            and pbjacobi keeps the inverse of every diagonal
+                            block. The matrix and the preconditioner are set
+                            up once. Each solve starts from zero, stops at
+                            |A c + R(0)| <= tolerance |R(0)| on the
+                            unpreconditioned residual, and the true residual
+                            is then recomputed explicitly; if it is above
+                            the tolerance the solve is repeated on it (at
+                            most twice more). A solve that ends above the
+                            tolerance, or a KSP breakdown, is a fatal error,
+                            so inaccurate coefficients never reach the outer
+                            residual. The KSP has its own options prefix,
+                            compact_<name>_coeff_ (e.g.
+                            -compact_displacement_coeff_ksp_type), read from
+                            the options of the outer solve (fvSolution
+                            solvers/D options, or the optionsFile) and from
+                            the optional sub-dictionary petscOptions of
+                            compactCoefficientSolver (keywords without the
+                            prefix). tolerance and maxIter are always those
+                            of compactCoefficientSolver. Serial only, like
+                            the other methods.
+    All methods solve the same equations; only the algebra differs.
+
+    With the environment variable S4F_COMPACT_COEFF_DUMP=<file> the
+    displacement coefficients of every vector solve are written to <file>
+    (overwritten each time; raw doubles, cell by cell, coefficient by
+    coefficient, solved components last), for comparing the methods.
 
 SourceFiles
     compactCoefficientSolver.C
@@ -130,8 +162,17 @@ class compactCoefficientSolver
         //- Largest relative residual |A c + R(0)|/|R(0)| seen in a solve
         mutable scalar maxRelativeResidual_;
 
+        //- The compactCoefficientSolver controls
+        const dictionary controls_;
+
+        //- Method: direct, iterative or petsc
+        const word method_;
+
         //- Iterative solve (method iterative) instead of the LDL^T factor
         const bool iterative_;
+
+        //- PETSc KSP solve (method petsc)
+        const bool petsc_;
 
         //- Iterative solve: relative residual tolerance and iteration limit
         const scalar tolerance_;
@@ -178,6 +219,21 @@ class compactCoefficientSolver
 
         //- Iterative method: add a block to the diagonal block of cellI
         void addDiagonalBlock(const label cellI, const List<scalar>& block);
+
+        //- PETSc method: add block (row-major) at block (rowCell, colCell)
+        void addPetscBlock
+        (
+            const label rowCell,
+            const label colCell,
+            const double* block
+        );
+
+        //- PETSc method: create the KSP and its options (in factorise)
+        void setUpPetsc();
+
+        //- PETSc method: x = -A^-1 r into the work vectors; returns the
+        //  relative true residual
+        scalar solvePetsc(const label component) const;
 
         //- Disallow default bitwise copy construct
         compactCoefficientSolver(const compactCoefficientSolver&);
@@ -284,10 +340,17 @@ public:
             return maxRelativeResidual_;
         }
 
-        //- Iterative method in use, and its iteration statistics
+        //- Iterative method in use (iterative or petsc), and its iteration
+        //  statistics
         bool iterative() const
         {
-            return iterative_;
+            return iterative_ || petsc_;
+        }
+
+        //- Method name: direct, iterative or petsc
+        const word& method() const
+        {
+            return method_;
         }
 
         label nIterations() const
