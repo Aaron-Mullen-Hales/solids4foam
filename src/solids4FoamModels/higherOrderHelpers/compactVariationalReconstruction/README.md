@@ -112,6 +112,22 @@ compact_cc_ksp_rtol                     "1e-12";
 compact_cc_ksp_max_it                   "2000";
 ```
 
+With `coefficientBlock scalar` the coefficient block of the block
+preconditioner is not assembled into the coupled preconditioning matrix
+(and not copied out of it). It equals (E_ref/F_ref)(A ⊗ I), with A the
+scalar Hessian of the reconstruction functional (the Compact 2 coefficient
+matrix), so A is assembled once as a SeqBAIJ matrix and the coefficient
+solve of the preconditioner is one `compact_cc_` solve per component:
+
+```c++
+compactPreconditioner { variant full; coefficientBlock scalar; }  // default: assembled
+compactSparsePreconditioningMatrix yes;
+```
+
+On the finite-strain manufactured solution (p = 3) this gives the same
+iterations and error norms as `assembled`, with about a third of the peak
+memory. Serial, displacement-only.
+
 ### Diagnostics
 
 - `S4F_MEMORY_DIAGNOSTICS=1`: memory (resident set, physical footprint and
