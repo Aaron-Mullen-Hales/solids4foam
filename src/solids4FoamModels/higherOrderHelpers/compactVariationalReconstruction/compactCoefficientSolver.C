@@ -41,6 +41,24 @@ struct Foam::compactCoefficientSolver::linearSystem
         ldlt;
 
     bool factorised = false;
+
+    // Iterative method (compactCoefficientSolver { method iterative; }):
+    // blocks of nCoeff x nCoeff scalars, row-major, and no global matrix
+
+    //- Diagonal block of every cell
+    std::vector<double> diag;
+
+    //- Owner-neighbour block of every internal face (rows: owner
+    //  coefficients, columns: neighbour coefficients); the
+    //  neighbour-owner block is its transpose
+    std::vector<double> off;
+
+    //- Cholesky factor (lower triangle) of every diagonal block
+    std::vector<double> diagChol;
+
+    //- Face addressing
+    labelList owner;
+    labelList neighbour;
 };
 
 
@@ -54,6 +72,33 @@ namespace
             std::chrono::steady_clock::now() - start
         ).count();
     }
+
+    // method direct | iterative of the compactCoefficientSolver controls
+    bool readIterative(const Foam::dictionary& controls)
+    {
+        const Foam::word method =
+            controls.lookupOrDefault<Foam::word>("method", "direct");
+
+        if (method != "direct" && method != "iterative")
+        {
+            FatalErrorInFunction
+                << "compactCoefficientSolver method " << method
+                << " unknown. Valid methods are direct and iterative"
+                << Foam::abort(Foam::FatalError);
+        }
+
+        return method == "iterative";
+    }
+
+    double vectorDot(const std::vector<double>& a, const std::vector<double>& b)
+    {
+        double s = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            s += a[i]*b[i];
+        }
+        return s;
+    }
 }
 
 
@@ -63,7 +108,8 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
 (
     const compactVariationalReconstruction& reconstruction,
     const boolList& prescribedPatches,
-    const word& name
+    const word& name,
+    const dictionary& controls
 )
 :
     reconstruction_(reconstruction),
@@ -74,7 +120,13 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     setupSeconds_(0),
     nSolves_(0),
     solveSeconds_(0),
-    maxRelativeResidual_(0)
+    maxRelativeResidual_(0),
+    iterative_(readIterative(controls)),
+    tolerance_(controls.lookupOrDefault<scalar>("tolerance", 1e-14)),
+    maxIter_(controls.lookupOrDefault<label>("maxIter", 1000)),
+    nIterations_(0),
+    maxIterations_(0),
+    nNotConverged_(0)
 {
     const auto start = std::chrono::steady_clock::now();
 
@@ -96,10 +148,28 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     const label n = nCoeff_;
 
     std::vector<Eigen::Triplet<double>>& triplets = systemPtr_->triplets;
-    triplets.reserve
-    (
-        size_t(nCells_ + 2*mesh.nInternalFaces())*size_t(n*n)
-    );
+
+    if (iterative_)
+    {
+        // Block storage only: no triplets, no global matrix
+        const size_t nn = size_t(n)*size_t(n);
+        systemPtr_->diag.assign(size_t(nCells_)*nn, 0.0);
+        systemPtr_->off.assign(size_t(mesh.nInternalFaces())*nn, 0.0);
+        systemPtr_->owner = labelList(owner);
+        systemPtr_->neighbour = labelList(neighbour);
+    }
+    else
+    {
+        triplets.reserve
+        (
+            size_t(nCells_ + 2*mesh.nInternalFaces())*size_t(n*n)
+        );
+    }
+
+    // Iterative method: largest |A_NP - A_PN^T|, relative to the largest
+    // entry (the block storage relies on the symmetry of A)
+    scalar asymmetry = 0;
+    scalar largest = 0;
 
     // Add one n x n block (row-major in block) at cell pair (rowCell, colCell)
     auto addBlock =
@@ -169,10 +239,39 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
             }
         }
 
-        addBlock(cellP, cellP, APP);
-        addBlock(cellP, cellN, APN);
-        addBlock(cellN, cellP, ANP);
-        addBlock(cellN, cellN, ANN);
+        if (iterative_)
+        {
+            addDiagonalBlock(cellP, APP);
+            addDiagonalBlock(cellN, ANN);
+
+            double* O = systemPtr_->off.data() + size_t(faceI)*size_t(n*n);
+            for (label i = 0; i < n; ++i)
+            {
+                for (label j = 0; j < n; ++j)
+                {
+                    O[i*n + j] = APN[i*n + j];
+                    asymmetry =
+                        max(asymmetry, mag(ANP[j*n + i] - APN[i*n + j]));
+                    largest = max(largest, mag(APN[i*n + j]));
+                }
+            }
+        }
+        else
+        {
+            addBlock(cellP, cellP, APP);
+            addBlock(cellP, cellN, APN);
+            addBlock(cellN, cellP, ANP);
+            addBlock(cellN, cellN, ANN);
+        }
+    }
+
+    if (iterative_ && asymmetry > 1e-12*max(largest, VSMALL))
+    {
+        FatalErrorInFunction
+            << "The " << name_ << " coefficient matrix is not symmetric "
+            << "(largest |A_NP - A_PN^T| = " << asymmetry << ", largest "
+            << "entry " << largest << "): the iterative method needs "
+            << "symmetry" << abort(FatalError);
     }
 
     // Boundary faces of prescribed-value patches: jump between the cell
@@ -211,7 +310,14 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
                 }
             }
 
-            addBlock(cellP, cellP, APP);
+            if (iterative_)
+            {
+                addDiagonalBlock(cellP, APP);
+            }
+            else
+            {
+                addBlock(cellP, cellP, APP);
+            }
         }
     }
 
@@ -245,12 +351,53 @@ Foam::scalar Foam::compactCoefficientSolver::solveComponent
         }
     }
 
-    const Eigen::VectorXd x = sys.ldlt.solve(rhs);
+    Eigen::VectorXd x;
+    scalar relative = 0;
 
-    // Relative residual of this solve, |A x - (-r)|/|r|
-    const double rNorm = rhs.norm();
-    const double residual = (sys.A*x - rhs).norm();
-    const scalar relative = rNorm > 0 ? residual/rNorm : residual;
+    if (iterative_)
+    {
+        // Conjugate gradients from zero. If the recursively updated
+        // residual reached the tolerance but the true one did not, restart
+        // from the true residual (at most twice)
+        const label N = size();
+        x = Eigen::VectorXd::Zero(N);
+        Eigen::VectorXd dx(N), Ax(N);
+        Eigen::VectorXd r = rhs;
+        const double bNorm = rhs.norm();
+        label iterations = 0;
+
+        for (label round = 0; round < 3; ++round)
+        {
+            if (r.norm() <= tolerance_*bNorm || iterations >= maxIter_)
+            {
+                break;
+            }
+
+            iterations += conjugateGradient(r.data(), dx.data(), bNorm);
+            x += dx;
+            blockMultiply(x.data(), Ax.data());
+            r = rhs - Ax;
+        }
+
+        // Relative residual of this solve, |A x - (-r)|/|r|
+        const double residual = r.norm();
+        relative = bNorm > 0 ? residual/bNorm : residual;
+        nIterations_ += iterations;
+        maxIterations_ = max(maxIterations_, iterations);
+        if (relative > tolerance_)
+        {
+            ++nNotConverged_;
+        }
+    }
+    else
+    {
+        x = sys.ldlt.solve(rhs);
+
+        // Relative residual of this solve, |A x - (-r)|/|r|
+        const double rNorm = rhs.norm();
+        const double residual = (sys.A*x - rhs).norm();
+        relative = rNorm > 0 ? residual/rNorm : residual;
+    }
 
     c.setSize(nCoeff_);
     for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
@@ -288,12 +435,22 @@ void Foam::compactCoefficientSolver::addCellOuterProduct
     {
         for (label j = 0; j < nCoeff_; ++j)
         {
-            systemPtr_->triplets.emplace_back
-            (
-                index(cellI, i),
-                index(cellI, j),
-                factor*phi[i]*phi[j]
-            );
+            if (iterative_)
+            {
+                systemPtr_->diag
+                [
+                    size_t(cellI)*size_t(nCoeff_*nCoeff_) + i*nCoeff_ + j
+                ] += factor*phi[i]*phi[j];
+            }
+            else
+            {
+                systemPtr_->triplets.emplace_back
+                (
+                    index(cellI, i),
+                    index(cellI, j),
+                    factor*phi[i]*phi[j]
+                );
+            }
         }
     }
 
@@ -311,6 +468,75 @@ void Foam::compactCoefficientSolver::factorise()
     }
 
     const auto start = std::chrono::steady_clock::now();
+
+    if (iterative_)
+    {
+        // Block-Jacobi preconditioner: Cholesky factor of every diagonal
+        // block (each is SPD, being a diagonal block of an SPD matrix)
+        const label n = nCoeff_;
+        sys.diagChol = sys.diag;
+        double minPivot = GREAT;
+        double maxPivot = 0;
+
+        for (label cellI = 0; cellI < nCells_; ++cellI)
+        {
+            double* L = sys.diagChol.data() + size_t(cellI)*size_t(n*n);
+
+            for (label j = 0; j < n; ++j)
+            {
+                double d = L[j*n + j];
+                for (label k = 0; k < j; ++k)
+                {
+                    d -= L[j*n + k]*L[j*n + k];
+                }
+
+                if (!(d > 0))
+                {
+                    FatalErrorInFunction
+                        << "Diagonal block of cell " << cellI << " of the "
+                        << name_ << " coefficient matrix is not positive "
+                        << "definite" << abort(FatalError);
+                }
+
+                minPivot = min(minPivot, d);
+                maxPivot = max(maxPivot, d);
+                L[j*n + j] = std::sqrt(d);
+
+                for (label i = j + 1; i < n; ++i)
+                {
+                    double v = L[i*n + j];
+                    for (label k = 0; k < j; ++k)
+                    {
+                        v -= L[i*n + k]*L[j*n + k];
+                    }
+                    L[i*n + j] = v/L[j*n + j];
+                }
+            }
+
+            // Zero the upper triangle (never read)
+            for (label i = 0; i < n; ++i)
+            {
+                for (label j = i + 1; j < n; ++j)
+                {
+                    L[i*n + j] = 0;
+                }
+            }
+        }
+
+        sys.factorised = true;
+        setupSeconds_ += secondsSince(start);
+
+        Info<< "    " << name_ << " coefficient matrix: " << size()
+            << " unknowns (" << nCells_ << " cells x " << nCoeff_
+            << "), " << matrixNonZeros() << " non-zeros, iterative solve "
+            << "(block storage " << storageBytes()/1048576.0 << " MB; "
+            << "conjugate gradients with block-Jacobi preconditioner, "
+            << "tolerance " << tolerance_ << ", maxIter " << maxIter_
+            << "), diagonal-block pivot ratio " << maxPivot/minPivot
+            << ", assembly + setup " << setupSeconds_ << " s" << endl;
+
+        return;
+    }
 
     sys.A.resize(size(), size());
     sys.A.setFromTriplets(sys.triplets.begin(), sys.triplets.end());
@@ -370,7 +596,15 @@ void Foam::compactCoefficientSolver::apply
         }
     }
 
-    const Eigen::VectorXd y = sys.A*x;
+    Eigen::VectorXd y(size());
+    if (iterative_)
+    {
+        blockMultiply(x.data(), y.data());
+    }
+    else
+    {
+        y = sys.A*x;
+    }
 
     result.setSize(nCoeff_);
     for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
@@ -468,17 +702,210 @@ Foam::scalar Foam::compactCoefficientSolver::checkAgainst
 
 Foam::label Foam::compactCoefficientSolver::matrixNonZeros() const
 {
+    if (iterative_)
+    {
+        return
+            label
+            (
+                (nCells_ + 2*systemPtr_->owner.size())*nCoeff_*nCoeff_
+            );
+    }
+
     return systemPtr_->A.nonZeros();
 }
 
 
 Foam::label Foam::compactCoefficientSolver::factorNonZeros() const
 {
+    if (iterative_)
+    {
+        return 0;
+    }
+
     return
         systemPtr_->factorised
       ? label(systemPtr_->ldlt.matrixL().nestedExpression().nonZeros())
       : 0;
 }
+
+
+double Foam::compactCoefficientSolver::storageBytes() const
+{
+    const linearSystem& sys = *systemPtr_;
+
+    if (iterative_)
+    {
+        return
+            8.0*(sys.diag.size() + sys.off.size() + sys.diagChol.size())
+          + 2.0*sizeof(label)*sys.owner.size();
+    }
+
+    // Compressed column storage of A and of the factor (value and row
+    // index per non-zero, column pointers), plus the pivots D
+    const double nA = sys.A.nonZeros();
+    const double nL = factorNonZeros();
+    return 12.0*(nA + nL) + 8.0*(size() + 1) + 8.0*size();
+}
+
+
+void Foam::compactCoefficientSolver::addDiagonalBlock
+(
+    const label cellI,
+    const List<scalar>& block
+)
+{
+    const label nn = nCoeff_*nCoeff_;
+    double* Dc = systemPtr_->diag.data() + size_t(cellI)*size_t(nn);
+    for (label k = 0; k < nn; ++k)
+    {
+        Dc[k] += block[k];
+    }
+}
+
+
+void Foam::compactCoefficientSolver::blockMultiply
+(
+    const double* x,
+    double* y
+) const
+{
+    const linearSystem& sys = *systemPtr_;
+    const label n = nCoeff_;
+    const size_t nn = size_t(n)*size_t(n);
+
+    for (label cellI = 0; cellI < nCells_; ++cellI)
+    {
+        const double* Dc = sys.diag.data() + size_t(cellI)*nn;
+        const double* xc = x + size_t(cellI)*n;
+        double* yc = y + size_t(cellI)*n;
+
+        for (label i = 0; i < n; ++i)
+        {
+            double s = 0;
+            for (label j = 0; j < n; ++j)
+            {
+                s += Dc[i*n + j]*xc[j];
+            }
+            yc[i] = s;
+        }
+    }
+
+    forAll(sys.owner, faceI)
+    {
+        const double* O = sys.off.data() + size_t(faceI)*nn;
+        const double* xP = x + size_t(sys.owner[faceI])*n;
+        const double* xN = x + size_t(sys.neighbour[faceI])*n;
+        double* yP = y + size_t(sys.owner[faceI])*n;
+        double* yN = y + size_t(sys.neighbour[faceI])*n;
+
+        for (label i = 0; i < n; ++i)
+        {
+            double s = 0;
+            const double xPi = xP[i];
+            for (label j = 0; j < n; ++j)
+            {
+                s += O[i*n + j]*xN[j];
+                yN[j] += O[i*n + j]*xPi;
+            }
+            yP[i] += s;
+        }
+    }
+}
+
+
+void Foam::compactCoefficientSolver::blockJacobi
+(
+    const double* x,
+    double* y
+) const
+{
+    const linearSystem& sys = *systemPtr_;
+    const label n = nCoeff_;
+    const size_t nn = size_t(n)*size_t(n);
+
+    for (label cellI = 0; cellI < nCells_; ++cellI)
+    {
+        const double* L = sys.diagChol.data() + size_t(cellI)*nn;
+        const double* xc = x + size_t(cellI)*n;
+        double* yc = y + size_t(cellI)*n;
+
+        // L z = x
+        for (label i = 0; i < n; ++i)
+        {
+            double s = xc[i];
+            for (label k = 0; k < i; ++k)
+            {
+                s -= L[i*n + k]*yc[k];
+            }
+            yc[i] = s/L[i*n + i];
+        }
+
+        // L^T y = z
+        for (label i = n - 1; i >= 0; --i)
+        {
+            double s = yc[i];
+            for (label k = i + 1; k < n; ++k)
+            {
+                s -= L[k*n + i]*yc[k];
+            }
+            yc[i] = s/L[i*n + i];
+        }
+    }
+}
+
+
+Foam::label Foam::compactCoefficientSolver::conjugateGradient
+(
+    const double* b,
+    double* x,
+    const double bRef
+) const
+{
+    const size_t N = size();
+    std::vector<double> r(b, b + N), z(N), p(N), q(N);
+    std::fill(x, x + N, 0.0);
+
+    if (std::sqrt(vectorDot(r, r)) <= tolerance_*bRef)
+    {
+        return 0;
+    }
+
+    blockJacobi(r.data(), z.data());
+    p = z;
+    double rz = vectorDot(r, z);
+    label iter = 0;
+
+    while (iter < maxIter_)
+    {
+        blockMultiply(p.data(), q.data());
+        const double alpha = rz/vectorDot(p, q);
+
+        for (size_t i = 0; i < N; ++i)
+        {
+            x[i] += alpha*p[i];
+            r[i] -= alpha*q[i];
+        }
+        ++iter;
+
+        if (std::sqrt(vectorDot(r, r)) <= tolerance_*bRef)
+        {
+            break;
+        }
+
+        blockJacobi(r.data(), z.data());
+        const double rzNew = vectorDot(r, z);
+        const double beta = rzNew/rz;
+        rz = rzNew;
+
+        for (size_t i = 0; i < N; ++i)
+        {
+            p[i] = z[i] + beta*p[i];
+        }
+    }
+
+    return iter;
+}
+
 
 
 // ************************************************************************* //

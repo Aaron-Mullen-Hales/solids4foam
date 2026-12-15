@@ -18,6 +18,10 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "nonLinGeomTotalLagTotalDispSolid.H"
+#include "processMemory.H"
+#ifdef USE_PETSC
+    #include "petscErrorHandling.H"
+#endif
 #include "fvm.H"
 #include "fvc.H"
 #include "fvMatrices.H"
@@ -565,7 +569,9 @@ bool nonLinGeomTotalLagTotalDispSolid::evolveSnes()
     }
 
     // Solve the nonlinear system and check the convergence
+    processMemory::report("time step: before the nonlinear solve");
     foamPetscSnesHelper::solve();
+    processMemory::report("time step: after the nonlinear solve");
 
     if (compactStatePtr_.valid())
     {
@@ -1011,7 +1017,70 @@ label nonLinGeomTotalLagTotalDispSolid::initialiseJacobian(Mat& jac)
     }
 
     // Initialise based on compact stencil fvMesh
-    return foamPetscSnesHelper::initialiseJacobian(jac, mesh(), blockSize_);
+    const label status =
+        foamPetscSnesHelper::initialiseJacobian(jac, mesh(), blockSize_);
+
+    if
+    (
+        compactStatePtr_.valid()
+     && compactStatePtr_->sparsePreconditioningMatrix()
+    )
+    {
+        // Compact variational: the cell blocks are inserted whole
+        // (blockSize x blockSize), but only their non-zero entries are kept;
+        // the unused preallocated space is released at assembly
+        // Preallocate for the non-zero pattern rather than whole blocks
+        // (assembly does not release preallocated space). Displacement-only
+        // coupled formulation, block [D | a]: a coefficient row couples only
+        // to the nCoeff coefficients of the same component in the cell and
+        // its face neighbours (the reconstruction Hessian); a D row (one
+        // entry per cell in the low-order surrogate) is given the whole
+        // block width per cell, a small overestimate. An entry outside this
+        // pattern stops the run (new non-zero allocation error), it is not
+        // silently added
+        if (!solvePressure() && !Pstream::parRun())
+        {
+            const label nComp = solidModel::twoD() ? 2 : 3;
+            const label nCoeff = (blockSize_ - nComp)/nComp;
+            labelList nCellsInRow(mesh().nCells(), 1);
+            forAll(mesh().owner(), faceI)
+            {
+                nCellsInRow[mesh().owner()[faceI]]++;
+                nCellsInRow[mesh().neighbour()[faceI]]++;
+            }
+
+            List<PetscInt> dnnz(mesh().nCells()*blockSize_);
+            List<PetscInt> onnz(dnnz.size(), 0);
+            forAll(nCellsInRow, cellI)
+            {
+                for (label fieldI = 0; fieldI < blockSize_; ++fieldI)
+                {
+                    dnnz[cellI*blockSize_ + fieldI] =
+                        (fieldI < nComp ? blockSize_ : nCoeff)
+                       *nCellsInRow[cellI];
+                }
+            }
+
+            AssertPETSc
+            (
+                MatMPIAIJSetPreallocation(jac, 0, dnnz.cdata(), 0, onnz.cdata())
+            );
+            AssertPETSc
+            (
+                MatSetOption(jac, MAT_NEW_NONZERO_ALLOCATION_ERR, PETSC_TRUE)
+            );
+        }
+
+        // After the preallocation, which rebuilds the internal matrices and
+        // would drop the option
+        AssertPETSc(MatSetOption(jac, MAT_IGNORE_ZERO_ENTRIES, PETSC_TRUE));
+
+        Info<< "Compact variational: zero entries of the preconditioning "
+            << "matrix blocks are not stored "
+            << "(compactSparsePreconditioningMatrix)" << endl;
+    }
+
+    return status;
 }
 
 
@@ -1038,6 +1107,19 @@ label nonLinGeomTotalLagTotalDispSolid::formResidual
     const Vec x
 )
 {
+    // Memory diagnostics at residual evaluations 1, 2, 4, 8, ...
+    {
+        static label nEvaluations = 0;
+        ++nEvaluations;
+        if ((nEvaluations & (nEvaluations - 1)) == 0)
+        {
+            processMemory::report
+            (
+                ("residual evaluation " + Foam::name(nEvaluations)).c_str()
+            );
+        }
+    }
+
     const fvMesh& mesh = this->mesh();
 
     // Copy x into the D field
@@ -1300,6 +1382,8 @@ label nonLinGeomTotalLagTotalDispSolid::formJacobian
     const Vec x
 )
 {
+    processMemory::report("preconditioning matrix: assembly starts");
+
     // Copy x into the D field
     volVectorField& D = const_cast<volVectorField&>(this->D());
     vectorField& DI = D;
@@ -1327,7 +1411,9 @@ label nonLinGeomTotalLagTotalDispSolid::formJacobian
         // operator. Eliminated coefficients (Compact 2) have no A_rec block
         const compactVariationalState& compact = compactStatePtr_();
         compact.insertMomentumJacobian(jac, D, impKf_);
-        return compact.insertDisplacementCoeffJacobian(jac);
+        const label status = compact.insertDisplacementCoeffJacobian(jac);
+        processMemory::report("preconditioning matrix: assembled");
+        return status;
     }
 
     if (solvePressure())
@@ -1494,6 +1580,8 @@ label nonLinGeomTotalLagTotalDispSolid::formJacobian
             approxJ, jac, 0, 0, solidModel::twoD() ? 2 : 3
         );
     }
+
+    processMemory::report("preconditioning matrix: assembled");
 
     return 0;
 }

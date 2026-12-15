@@ -195,6 +195,13 @@ class compactVariationalState
         //  scheme (compactMomentumStabilisation; required for degree 1)
         const Switch momentumStabilisation_;
 
+        //- Store only the non-zero entries of the preconditioning matrix
+        //  (compactSparsePreconditioningMatrix): the cell blocks are
+        //  inserted whole, and the coupled formulation's blocks are mostly
+        //  zero (the D and coefficient unknowns are not coupled in it, nor
+        //  are the Cartesian components of the coefficients)
+        const Switch sparsePreconditioningMatrix_;
+
         //- Coefficient solvers of the eliminated formulation
         autoPtr<compactCoefficientSolver> displacementSolverPtr_;
         autoPtr<compactCoefficientSolver> pressureSolverPtr_;
@@ -366,6 +373,13 @@ public:
             bool momentumStabilisation() const
             {
                 return momentumStabilisation_;
+            }
+
+            //- True if zero entries of the cell blocks are left out of the
+            //  preconditioning matrix (compactSparsePreconditioningMatrix)
+            bool sparsePreconditioningMatrix() const
+            {
+                return sparsePreconditioningMatrix_;
             }
 
             //- The displacement reconstruction

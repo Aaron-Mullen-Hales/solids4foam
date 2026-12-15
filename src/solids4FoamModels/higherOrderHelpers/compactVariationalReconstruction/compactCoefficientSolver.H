@@ -58,6 +58,26 @@ Description
     implementation, A c == R(c) - R(0) for a deterministic test vector c,
     and every solve records its relative residual |A c + R(0)|/|R(0)|.
 
+    Two ways of solving with A (sub-dictionary compactCoefficientSolver of
+    the solid model, read by compactVariationalState):
+        method direct;      (default) the sparse LDL^T above. Its factor
+                            fills in strongly in 3-D (AMD ordering of the
+                            scalar matrix): 3.7 GB at 20^3 cells and cubic
+                            polynomials, growing faster than the mesh.
+        method iterative;   preconditioned conjugate gradients. A is stored
+                            in nCoeff x nCoeff blocks, one per cell and one
+                            per internal face (A is symmetric, so the
+                            neighbour-owner block is the transpose of the
+                            owner-neighbour block), with no global
+                            factorisation; the preconditioner is the
+                            Cholesky factor of each diagonal block (block
+                            Jacobi). Each solve starts from zero and stops
+                            when |A c + R(0)| <= tolerance |R(0)| (default
+                            1e-14) or after maxIter iterations (default
+                            1000), so the result does not depend on earlier
+                            solves.
+    Both methods solve the same equations; only the algebra differs.
+
 SourceFiles
     compactCoefficientSolver.C
 
@@ -67,6 +87,7 @@ SourceFiles
 #define compactCoefficientSolver_H
 
 #include "compactVariationalReconstruction.H"
+#include "dictionary.H"
 #include <memory>
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -109,6 +130,20 @@ class compactCoefficientSolver
         //- Largest relative residual |A c + R(0)|/|R(0)| seen in a solve
         mutable scalar maxRelativeResidual_;
 
+        //- Iterative solve (method iterative) instead of the LDL^T factor
+        const bool iterative_;
+
+        //- Iterative solve: relative residual tolerance and iteration limit
+        const scalar tolerance_;
+        const label maxIter_;
+
+        //- Iterative solve: total and largest number of iterations per solve
+        mutable label nIterations_;
+        mutable label maxIterations_;
+
+        //- Iterative solve: solves that stopped above the tolerance
+        mutable label nNotConverged_;
+
 
     // Private Member Functions
 
@@ -124,6 +159,25 @@ class compactCoefficientSolver
             const List<scalarField>& r,
             List<scalarField>& c
         ) const;
+
+        //- Iterative method: y = A x on the block storage
+        void blockMultiply(const double* x, double* y) const;
+
+        //- Iterative method: y = M^-1 x with M the block diagonal of A
+        void blockJacobi(const double* x, double* y) const;
+
+        //- Iterative method: x = A^-1 b by preconditioned conjugate
+        //  gradients from x = 0, until |b - A x| <= tolerance*bRef;
+        //  returns the number of iterations
+        label conjugateGradient
+        (
+            const double* b,
+            double* x,
+            const double bRef
+        ) const;
+
+        //- Iterative method: add a block to the diagonal block of cellI
+        void addDiagonalBlock(const label cellI, const List<scalar>& block);
 
         //- Disallow default bitwise copy construct
         compactCoefficientSolver(const compactCoefficientSolver&);
@@ -145,7 +199,8 @@ public:
         (
             const compactVariationalReconstruction& reconstruction,
             const boolList& prescribedPatches,
-            const word& name
+            const word& name,
+            const dictionary& controls = dictionary::null
         );
 
 
@@ -228,6 +283,30 @@ public:
         {
             return maxRelativeResidual_;
         }
+
+        //- Iterative method in use, and its iteration statistics
+        bool iterative() const
+        {
+            return iterative_;
+        }
+
+        label nIterations() const
+        {
+            return nIterations_;
+        }
+
+        label maxIterations() const
+        {
+            return maxIterations_;
+        }
+
+        label nNotConverged() const
+        {
+            return nNotConverged_;
+        }
+
+        //- Bytes held by the matrix and its factor or preconditioner
+        double storageBytes() const;
 };
 
 

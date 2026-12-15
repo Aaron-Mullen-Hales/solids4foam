@@ -18,6 +18,7 @@ License
 \*---------------------------------------------------------------------------*/
 
 #include "compactVariationalState.H"
+#include "processMemory.H"
 #include "fvm.H"
 #include "fvc.H"
 #include "fvMatrices.H"
@@ -690,10 +691,21 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
             (
                 displacementReconstruction(),
                 prescribed,
-                "displacement"
+                "displacement",
+                solid_.solidModelDict().subOrEmptyDict
+                (
+                    "compactCoefficientSolver"
+                )
             )
         );
+        processMemory::report("displacement coefficient matrix assembled");
         displacementSolverPtr_->factorise();
+        processMemory::report
+        (
+            displacementSolverPtr_->iterative()
+          ? "displacement coefficient preconditioner set up"
+          : "displacement coefficient matrix factorised"
+        );
 
         // Check: A c == R(c) - R(0) with the residual implementation
         const label nCoeff = displacementCoeffs_.size();
@@ -757,7 +769,8 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
         (
             pressureReconstruction(),
             boolList(mesh.boundary().size(), false),
-            "pressure"
+            "pressure",
+            solid_.solidModelDict().subOrEmptyDict("compactCoefficientSolver")
         )
     );
 
@@ -959,6 +972,11 @@ void Foam::compactVariationalState::report() const
     scalar solves = 0;
     label n = 0;
     scalar worst = 0;
+    bool iterative = false;
+    label iterations = 0;
+    label maxIterations = 0;
+    label notConverged = 0;
+    double storage = 0;
 
     for
     (
@@ -972,6 +990,11 @@ void Foam::compactVariationalState::report() const
             solves += s->solveSeconds();
             n += s->nSolves();
             worst = max(worst, s->maxRelativeResidual());
+            iterative = iterative || s->iterative();
+            iterations += s->nIterations();
+            maxIterations = max(maxIterations, s->maxIterations());
+            notConverged += s->nNotConverged();
+            storage += s->storageBytes();
         }
     }
 
@@ -979,6 +1002,19 @@ void Foam::compactVariationalState::report() const
         << "factorisation) wall time = " << setup << " s, "
         << n << " component solves, solve wall time = " << solves
         << " s, max relative solve residual = " << worst << endl;
+
+    Info<< "Compact coefficient elimination: "
+        << (iterative ? "iterative" : "direct") << " solve, matrix and "
+        << (iterative ? "preconditioner" : "factor") << " storage "
+        << storage/1048576.0 << " MB";
+    if (iterative)
+    {
+        Info<< ", conjugate-gradient iterations: total " << iterations
+            << ", mean " << (n > 0 ? scalar(iterations)/n : 0)
+            << ", max " << maxIterations << " per component solve, "
+            << notConverged << " solves above the tolerance";
+    }
+    Info<< endl;
 }
 
 
@@ -1037,6 +1073,13 @@ Foam::compactVariationalState::compactVariationalState
             "compactMomentumStabilisation", false
         )
     ),
+    sparsePreconditioningMatrix_
+    (
+        solid.solidModelDict().lookupOrDefault<Switch>
+        (
+            "compactSparsePreconditioningMatrix", false
+        )
+    ),
     displacementSolverPtr_(),
     pressureSolverPtr_(),
     writeCoefficients_
@@ -1053,6 +1096,8 @@ Foam::compactVariationalState::compactVariationalState
    ,preconditionerPtr_()
 #endif
 {
+    processMemory::report("compact state: construction starts");
+
     // Degree 1 needs the momentum stabilisation: the face gradient of linear
     // cell polynomials (mean of the two cell gradients) is zero for the
     // odd-even displacement mode, whose minimising coefficients alternate
@@ -1209,6 +1254,8 @@ Foam::compactVariationalState::compactVariationalState
             << endl;
     }
 #endif
+
+    processMemory::report("compact state: constructed");
 }
 
 
