@@ -633,6 +633,21 @@ void Foam::compactCoefficientSolver::addCellOuterProduct
 }
 
 
+#ifdef USE_PETSC
+Mat Foam::compactCoefficientSolver::petscMatrix() const
+{
+    if (!petsc_ || !systemPtr_->pA || !systemPtr_->ksp)
+    {
+        FatalErrorInFunction
+            << "petscMatrix() needs method petsc and factorise()"
+            << abort(FatalError);
+    }
+
+    return systemPtr_->pA;
+}
+#endif
+
+
 void Foam::compactCoefficientSolver::factorise()
 {
     linearSystem& sys = *systemPtr_;

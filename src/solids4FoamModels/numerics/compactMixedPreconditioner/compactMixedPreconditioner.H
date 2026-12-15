@@ -96,6 +96,19 @@ class compactMixedPreconditioner
         KSP kspU_;
         KSP kspC_;
 
+        //- Optional scalar coefficient block (not owned): when set, H is
+        //  taken as scale*(A (x) I_nComponents), with A the per-component
+        //  Hessian (block size nCoeff), instead of being extracted from the
+        //  preconditioning matrix; H^-1 is then one solve with A per
+        //  component. The coefficient fields of a cell block are ordered
+        //  nComponents*coeff + component
+        Mat Ascalar_;
+        label nComponents_;
+        scalar coeffScale_;
+
+        //- Work vectors of the scalar solves
+        Vec sr_, sy_;
+
         //- Work vectors (sub-space and full space)
         Vec ru_, rc_, yu_, yc_, zc_, tu_, tc_;
         Vec wFull_, jwFull_;
@@ -149,6 +162,15 @@ public:
 
 
     // Member Functions
+
+        //- Use the scalar coefficient block A (see Ascalar_): H =
+        //  scale*(A (x) I_nComponents). Call before the first setUp
+        void setScalarCoefficientMatrix
+        (
+            Mat A,
+            const label nComponents,
+            const scalar scale
+        );
 
         //- (Re-)build the sub-matrices and inner solvers from the PC's
         //  preconditioning matrix

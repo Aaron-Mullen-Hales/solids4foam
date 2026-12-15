@@ -121,6 +121,9 @@ SourceFiles
 #include "compactVariationalReconstruction.H"
 #include "dictionary.H"
 #include <memory>
+#ifdef USE_PETSC
+    #include <petscmat.h>
+#endif
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -277,6 +280,14 @@ public:
 
         //- Factorise the assembled matrix (once; the matrix is fixed)
         void factorise();
+
+#ifdef USE_PETSC
+        //- The assembled matrix A (SeqBAIJ, block size nCoeff) of method
+        //  petsc, after factorise(); owned by this object. Compact 1 uses it
+        //  for the coefficient block of its block preconditioner
+        //  (compactPreconditioner { coefficientBlock scalar; })
+        Mat petscMatrix() const;
+#endif
 
         //- Apply the assembled matrix, result = A c (for checks)
         void apply

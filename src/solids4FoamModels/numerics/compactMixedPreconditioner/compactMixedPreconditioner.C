@@ -46,6 +46,11 @@ Foam::compactMixedPreconditioner::compactMixedPreconditioner
     Pcc_(nullptr),
     kspU_(nullptr),
     kspC_(nullptr),
+    Ascalar_(nullptr),
+    nComponents_(0),
+    coeffScale_(1),
+    sr_(nullptr),
+    sy_(nullptr),
     ru_(nullptr),
     rc_(nullptr),
     yu_(nullptr),
@@ -108,6 +113,8 @@ Foam::compactMixedPreconditioner::~compactMixedPreconditioner()
     VecDestroy(&tc_);
     VecDestroy(&wFull_);
     VecDestroy(&jwFull_);
+    VecDestroy(&sr_);
+    VecDestroy(&sy_);
 }
 
 
@@ -194,6 +201,44 @@ bool Foam::compactMixedPreconditioner::validVariant(const word& variant)
 }
 
 
+void Foam::compactMixedPreconditioner::setScalarCoefficientMatrix
+(
+    Mat A,
+    const label nComponents,
+    const scalar scale
+)
+{
+    if (kspC_)
+    {
+        FatalErrorInFunction
+            << "setScalarCoefficientMatrix after the first setUp"
+            << abort(FatalError);
+    }
+
+    PetscInt rows = 0, bs = 0;
+    AssertPETSc(MatGetLocalSize(A, &rows, nullptr));
+    AssertPETSc(MatGetBlockSize(A, &bs));
+
+    if
+    (
+        nComponents < 1
+     || label(bs)*nComponents != coefficientFields_.size()
+     || scale <= 0
+    )
+    {
+        FatalErrorInFunction
+            << "Scalar coefficient block of block size " << bs << " for "
+            << nComponents << " components does not match the "
+            << coefficientFields_.size() << " coefficient fields per cell"
+            << " (scale " << scale << ")" << abort(FatalError);
+    }
+
+    Ascalar_ = A;
+    nComponents_ = nComponents;
+    coeffScale_ = scale;
+}
+
+
 Foam::label Foam::compactMixedPreconditioner::setUp(PC pc)
 {
     PetscLogDouble t0 = 0, t1 = 0;
@@ -209,13 +254,22 @@ Foam::label Foam::compactMixedPreconditioner::setUp(PC pc)
 
     const MatReuse reuse = Puu_ ? MAT_REUSE_MATRIX : MAT_INITIAL_MATRIX;
     AssertPETSc(MatCreateSubMatrix(P, isU_, isU_, reuse, &Puu_));
-    AssertPETSc(MatCreateSubMatrix(P, isC_, isC_, reuse, &Pcc_));
+    if (!Ascalar_)
+    {
+        AssertPETSc(MatCreateSubMatrix(P, isC_, isC_, reuse, &Pcc_));
+    }
+
+    // The coefficient block: extracted from P, or the scalar block A
+    Mat Mc = Ascalar_ ? Ascalar_ : Pcc_;
 
     if (!kspU_)
     {
         auto makeKsp = [](Mat M, KSP& ksp, const char* prefix)
         {
-            AssertPETSc(KSPCreate(PETSC_COMM_WORLD, &ksp));
+            AssertPETSc
+            (
+                KSPCreate(PetscObjectComm(PetscObject(M)), &ksp)
+            );
             AssertPETSc(KSPSetOptionsPrefix(ksp, prefix));
             AssertPETSc(KSPSetOperators(ksp, M, M));
             AssertPETSc(KSPSetType(ksp, KSPPREONLY));
@@ -226,19 +280,44 @@ Foam::label Foam::compactMixedPreconditioner::setUp(PC pc)
         };
 
         makeKsp(Puu_, kspU_, "compact_uu_");
-        makeKsp(Pcc_, kspC_, "compact_cc_");
+        makeKsp(Mc, kspC_, "compact_cc_");
 
         AssertPETSc(MatCreateVecs(Puu_, &ru_, &yu_));
         AssertPETSc(VecDuplicate(ru_, &tu_));
-        AssertPETSc(MatCreateVecs(Pcc_, &rc_, &yc_));
+        AssertPETSc(MatCreateVecs(P, &wFull_, &jwFull_));
+        if (Ascalar_)
+        {
+            // Coefficient-space vectors with the layout of the c part of
+            // the full vector; scalar vectors for the per-component solves
+            Vec sub;
+            AssertPETSc(VecGetSubVector(wFull_, isC_, &sub));
+            AssertPETSc(VecDuplicate(sub, &rc_));
+            AssertPETSc(VecRestoreSubVector(wFull_, isC_, &sub));
+            AssertPETSc(MatCreateVecs(Ascalar_, &sr_, &sy_));
+
+            PetscInt nc = 0, ns = 0;
+            AssertPETSc(VecGetLocalSize(rc_, &nc));
+            AssertPETSc(VecGetLocalSize(sr_, &ns));
+            if (nc != ns*nComponents_)
+            {
+                FatalErrorInFunction
+                    << "Coefficient unknowns " << nc << " != " << nComponents_
+                    << " x " << ns << " of the scalar coefficient block"
+                    << abort(FatalError);
+            }
+        }
+        else
+        {
+            AssertPETSc(MatCreateVecs(Pcc_, &rc_, nullptr));
+        }
+        AssertPETSc(VecDuplicate(rc_, &yc_));
         AssertPETSc(VecDuplicate(rc_, &zc_));
         AssertPETSc(VecDuplicate(rc_, &tc_));
-        AssertPETSc(MatCreateVecs(P, &wFull_, &jwFull_));
     }
     else
     {
         AssertPETSc(KSPSetOperators(kspU_, Puu_, Puu_));
-        AssertPETSc(KSPSetOperators(kspC_, Pcc_, Pcc_));
+        AssertPETSc(KSPSetOperators(kspC_, Mc, Mc));
     }
 
     AssertPETSc(KSPSetUp(kspU_));
@@ -256,7 +335,9 @@ Foam::label Foam::compactMixedPreconditioner::setUp(PC pc)
         Info<< "compactMixedPreconditioner: variant " << variant_
             << ", physical unknowns " << nu << " (fields "
             << physicalFields_ << "), coefficient unknowns " << nc
-            << " (fields " << coefficientFields_ << ")" << endl;
+            << " (fields " << coefficientFields_ << "), coefficient block "
+            << (Ascalar_ ? "scalar (one solve per component)" : "assembled")
+            << endl;
     }
 
     return 0;
@@ -302,7 +383,48 @@ Foam::label Foam::compactMixedPreconditioner::apply
     auto solveC = [&](Vec rhs, Vec sol)
     {
         PetscTime(&s0);
-        AssertPETSc(KSPSolve(kspC_, rhs, sol));
+        if (!Ascalar_)
+        {
+            AssertPETSc(KSPSolve(kspC_, rhs, sol));
+        }
+        else
+        {
+            // H = scale*(A (x) I): per component, gather the strided
+            // entries, solve with A, scatter back; then divide by scale
+            PetscInt ns = 0;
+            AssertPETSc(VecGetLocalSize(sr_, &ns));
+            const label nc = nComponents_;
+            for (label cmpt = 0; cmpt < nc; ++cmpt)
+            {
+                {
+                    const PetscScalar* r = nullptr;
+                    PetscScalar* s = nullptr;
+                    AssertPETSc(VecGetArrayRead(rhs, &r));
+                    AssertPETSc(VecGetArray(sr_, &s));
+                    for (PetscInt i = 0; i < ns; ++i)
+                    {
+                        s[i] = r[i*nc + cmpt];
+                    }
+                    AssertPETSc(VecRestoreArray(sr_, &s));
+                    AssertPETSc(VecRestoreArrayRead(rhs, &r));
+                }
+
+                AssertPETSc(KSPSolve(kspC_, sr_, sy_));
+
+                {
+                    const PetscScalar* s = nullptr;
+                    PetscScalar* y = nullptr;
+                    AssertPETSc(VecGetArrayRead(sy_, &s));
+                    AssertPETSc(VecGetArray(sol, &y));
+                    for (PetscInt i = 0; i < ns; ++i)
+                    {
+                        y[i*nc + cmpt] = s[i]/coeffScale_;
+                    }
+                    AssertPETSc(VecRestoreArray(sol, &y));
+                    AssertPETSc(VecRestoreArrayRead(sy_, &s));
+                }
+            }
+        }
         PetscTime(&s1);
         cSolveTime_ += s1 - s0;
     };

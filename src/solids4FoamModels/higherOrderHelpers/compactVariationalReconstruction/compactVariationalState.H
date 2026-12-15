@@ -206,6 +206,12 @@ class compactVariationalState
         autoPtr<compactCoefficientSolver> displacementSolverPtr_;
         autoPtr<compactCoefficientSolver> pressureSolverPtr_;
 
+        //- Scalar Hessian of the displacement reconstruction (method petsc)
+        //  for the coefficient block of the block preconditioner of the
+        //  coupled formulation (compactPreconditioner { coefficientBlock
+        //  scalar; })
+        autoPtr<compactCoefficientSolver> preconditionerCoeffSolverPtr_;
+
         //- Write the coefficient fields
         const Switch writeCoefficients_;
 
@@ -253,6 +259,15 @@ class compactVariationalState
         //- Assemble and factorise the coefficient matrices, and check them
         //  against the residual implementation (eliminated only)
         void buildCoefficientSolvers();
+
+        //- Assemble and set up a coefficient solver of the displacement
+        //  reconstruction (internal faces and prescribed-displacement
+        //  patches) and check it against the residual implementation
+        autoPtr<compactCoefficientSolver> newDisplacementCoefficientSolver
+        (
+            const word& name,
+            const dictionary& controls
+        ) const;
 
 #ifdef USE_PETSC
         //- Solve a (and b) for the cell averages of the solution vector x
@@ -384,6 +399,14 @@ public:
             bool sparsePreconditioningMatrix() const
             {
                 return sparsePreconditioningMatrix_;
+            }
+
+            //- True if the coefficient block of the block preconditioner is
+            //  the scalar Hessian, so the coefficient rows of the
+            //  preconditioning matrix stay empty
+            bool scalarCoefficientBlock() const
+            {
+                return preconditionerCoeffSolverPtr_.valid();
             }
 
             //- The displacement reconstruction

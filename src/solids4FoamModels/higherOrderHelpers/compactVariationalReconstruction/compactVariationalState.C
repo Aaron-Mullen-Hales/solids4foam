@@ -683,6 +683,113 @@ const
 }
 
 
+Foam::autoPtr<Foam::compactCoefficientSolver>
+Foam::compactVariationalState::newDisplacementCoefficientSolver
+(
+    const word& name,
+    const dictionary& controls
+) const
+{
+    const fvMesh& mesh = solid_.mesh();
+    const volVectorField& D = solid_.D();
+    const label nCells = mesh.nCells();
+
+    // A deterministic, non-polynomial test vector for the matrix check
+    auto testValue = [](const label i, const scalar phase)
+    {
+        return Foam::sin(1.618*scalar(i) + phase);
+    };
+
+    // Internal faces plus the prescribed-displacement patches, exactly the
+    // terms of reconstructionResidual(D, ...)
+    boolList prescribed(mesh.boundary().size(), false);
+    forAll(prescribed, patchI)
+    {
+        prescribed[patchI] =
+            isA<fixedDisplacementFvPatchVectorField>
+            (
+                D.boundaryField()[patchI]
+            );
+    }
+
+    autoPtr<compactCoefficientSolver> solverPtr
+    (
+        new compactCoefficientSolver
+        (
+            displacementReconstruction(),
+            prescribed,
+            name,
+            controls
+        )
+    );
+    processMemory::report
+    (
+        (std::string(name) + " coefficient matrix assembled").c_str()
+    );
+    solverPtr->factorise();
+    processMemory::report
+    (
+        (
+            std::string(name)
+          + (
+                solverPtr->iterative()
+              ? " coefficient preconditioner set up"
+              : " coefficient matrix factorised"
+            )
+        ).c_str()
+    );
+
+    // Check: A c == R(c) - R(0) with the residual implementation
+    const label nCoeff = displacementCoeffs_.size();
+    List<vectorField> c(nCoeff, vectorField(nCells, vector::zero));
+    List<vectorField> zero(nCoeff, vectorField(nCells, vector::zero));
+    forAll(c, coeffI)
+    {
+        forAll(c[coeffI], cellI)
+        {
+            const label i = cellI*nCoeff + coeffI;
+            c[coeffI][cellI] = vector
+            (
+                testValue(i, 0.3),
+                testValue(i, 1.1),
+                nComponents_ == 3 ? testValue(i, 2.3) : 0
+            );
+        }
+    }
+
+    List<vectorField> Rc, R0;
+    displacementReconstruction().reconstructionResidual(D, c, Rc);
+    displacementReconstruction().reconstructionResidual(D, zero, R0);
+
+    scalar worst = 0;
+    forAll(components_, i)
+    {
+        const direction cmpt = components_[i];
+        List<scalarField> cc(nCoeff), Rcc(nCoeff), R0c(nCoeff);
+        forAll(cc, coeffI)
+        {
+            cc[coeffI] = c[coeffI].component(cmpt);
+            Rcc[coeffI] = Rc[coeffI].component(cmpt);
+            R0c[coeffI] = R0[coeffI].component(cmpt);
+        }
+        worst = max(worst, solverPtr->checkAgainst(cc, Rcc, R0c));
+    }
+
+    Info<< "    " << name << " matrix check: |A c - (R(c) - R(0))|"
+        << "/|R(c) - R(0)| = " << worst << endl;
+
+    if (worst > 1e-10)
+    {
+        FatalErrorInFunction
+            << "The assembled displacement coefficient matrix does not "
+            << "match the reconstruction residual (relative difference "
+            << worst << ")" << abort(FatalError);
+    }
+
+    return solverPtr;
+}
+
+
 void Foam::compactVariationalState::buildCoefficientSolvers()
 {
     const fvMesh& mesh = solid_.mesh();
@@ -699,83 +806,12 @@ void Foam::compactVariationalState::buildCoefficientSolvers()
 
     // Displacement: internal faces plus the prescribed-displacement patches,
     // exactly the terms of reconstructionResidual(D, ...)
-    {
-        boolList prescribed(mesh.boundary().size(), false);
-        forAll(prescribed, patchI)
-        {
-            prescribed[patchI] =
-                isA<fixedDisplacementFvPatchVectorField>
-                (
-                    D.boundaryField()[patchI]
-                );
-        }
-
-        displacementSolverPtr_.reset
+    displacementSolverPtr_ =
+        newDisplacementCoefficientSolver
         (
-            new compactCoefficientSolver
-            (
-                displacementReconstruction(),
-                prescribed,
-                "displacement",
-                coefficientSolverControls()
-            )
+            "displacement",
+            coefficientSolverControls()
         );
-        processMemory::report("displacement coefficient matrix assembled");
-        displacementSolverPtr_->factorise();
-        processMemory::report
-        (
-            displacementSolverPtr_->iterative()
-          ? "displacement coefficient preconditioner set up"
-          : "displacement coefficient matrix factorised"
-        );
-
-        // Check: A c == R(c) - R(0) with the residual implementation
-        const label nCoeff = displacementCoeffs_.size();
-        List<vectorField> c(nCoeff, vectorField(nCells, vector::zero));
-        List<vectorField> zero(nCoeff, vectorField(nCells, vector::zero));
-        forAll(c, coeffI)
-        {
-            forAll(c[coeffI], cellI)
-            {
-                const label i = cellI*nCoeff + coeffI;
-                c[coeffI][cellI] = vector
-                (
-                    testValue(i, 0.3),
-                    testValue(i, 1.1),
-                    nComponents_ == 3 ? testValue(i, 2.3) : 0
-                );
-            }
-        }
-
-        List<vectorField> Rc, R0;
-        displacementReconstruction().reconstructionResidual(D, c, Rc);
-        displacementReconstruction().reconstructionResidual(D, zero, R0);
-
-        scalar worst = 0;
-        forAll(components_, i)
-        {
-            const direction cmpt = components_[i];
-            List<scalarField> cc(nCoeff), Rcc(nCoeff), R0c(nCoeff);
-            forAll(cc, coeffI)
-            {
-                cc[coeffI] = c[coeffI].component(cmpt);
-                Rcc[coeffI] = Rc[coeffI].component(cmpt);
-                R0c[coeffI] = R0[coeffI].component(cmpt);
-            }
-            worst = max(worst, displacementSolverPtr_->checkAgainst(cc, Rcc, R0c));
-        }
-
-        Info<< "    displacement matrix check: |A c - (R(c) - R(0))|"
-            << "/|R(c) - R(0)| = " << worst << endl;
-
-        if (worst > 1e-10)
-        {
-            FatalErrorInFunction
-                << "The assembled displacement coefficient matrix does not "
-                << "match the reconstruction residual (relative difference "
-                << worst << ")" << abort(FatalError);
-        }
-    }
 
     if (!compactPressure_)
     {
@@ -1106,6 +1142,7 @@ Foam::compactVariationalState::compactVariationalState
     ),
     displacementSolverPtr_(),
     pressureSolverPtr_(),
+    preconditionerCoeffSolverPtr_(),
     writeCoefficients_
     (
         solid.solidModelDict().lookupOrDefault<Switch>
@@ -1276,6 +1313,56 @@ Foam::compactVariationalState::compactVariationalState
 
         Info<< "compactPreconditioner selected (use -pc_type physics)"
             << endl;
+
+        // Optional: the coefficient block H of the preconditioner from the
+        // scalar Hessian A (one nCoeff x nCoeff block per cell and face, as
+        // in Compact 2) instead of the assembled preconditioning matrix. H
+        // is (E_ref/F_ref)*(A (x) I_nComponents) exactly (see
+        // insertCoefficientHessian); the coefficient rows of the
+        // preconditioning matrix are then left empty, which removes its
+        // largest block and the copy extracted from it
+        const word coefficientBlock
+        (
+            solid_.solidModelDict().subDict("compactPreconditioner")
+               .lookupOrDefault<word>("coefficientBlock", "assembled")
+        );
+
+        if (coefficientBlock == "scalar")
+        {
+            if (solvePressure_ || compactPressure_ || Pstream::parRun())
+            {
+                FatalErrorInFunction
+                    << "compactPreconditioner { coefficientBlock scalar; } "
+                    << "is implemented for the serial displacement-only "
+                    << "coupled formulation" << abort(FatalError);
+            }
+
+            dictionary controls(coefficientSolverControls());
+            controls.set("method", word("petsc"));
+            preconditionerCoeffSolverPtr_ =
+                newDisplacementCoefficientSolver
+                (
+                    "displacementPreconditioner",
+                    controls
+                );
+
+            preconditionerPtr_->setScalarCoefficientMatrix
+            (
+                preconditionerCoeffSolverPtr_->petscMatrix(),
+                nComponents_,
+                ERef_/FRef_
+            );
+
+            Info<< "compactPreconditioner: coefficient block from the "
+                << "scalar Hessian (coefficientBlock scalar)" << endl;
+        }
+        else if (coefficientBlock != "assembled")
+        {
+            FatalErrorInFunction
+                << "compactPreconditioner coefficientBlock "
+                << coefficientBlock << ": use assembled or scalar"
+                << abort(FatalError);
+        }
     }
 #endif
 
@@ -1701,9 +1788,11 @@ Foam::label Foam::compactVariationalState::insertDisplacementCoeffJacobian
     Mat jac
 ) const
 {
-    if (eliminate_)
+    if (eliminate_ || scalarCoefficientBlock())
     {
-        // No coefficient unknowns in the outer system
+        // No coefficient unknowns in the outer system, or the coefficient
+        // block of the preconditioner is the scalar Hessian
+        // (compactPreconditioner { coefficientBlock scalar; })
         return 0;
     }
 

@@ -1049,6 +1049,16 @@ label nonLinGeomTotalLagTotalDispSolid::initialiseJacobian(Mat& jac)
                 nCellsInRow[mesh().neighbour()[faceI]]++;
             }
 
+            // With compactPreconditioner { coefficientBlock scalar; } the
+            // coefficient rows hold only their diagonal entry (the
+            // preconditioner takes that block from the scalar Hessian; the
+            // whole cell blocks inserted for D carry explicit zeros on the
+            // diagonal, which MAT_IGNORE_ZERO_ENTRIES keeps), and a D row is
+            // given the D components of each cell only
+            const bool scalarBlock =
+                compactStatePtr_->scalarCoefficientBlock();
+            const label dRowWidth = scalarBlock ? nComp : blockSize_;
+
             List<PetscInt> dnnz(mesh().nCells()*blockSize_);
             List<PetscInt> onnz(dnnz.size(), 0);
             forAll(nCellsInRow, cellI)
@@ -1056,8 +1066,9 @@ label nonLinGeomTotalLagTotalDispSolid::initialiseJacobian(Mat& jac)
                 for (label fieldI = 0; fieldI < blockSize_; ++fieldI)
                 {
                     dnnz[cellI*blockSize_ + fieldI] =
-                        (fieldI < nComp ? blockSize_ : nCoeff)
-                       *nCellsInRow[cellI];
+                        fieldI < nComp
+                      ? dRowWidth*nCellsInRow[cellI]
+                      : (scalarBlock ? 1 : nCoeff*nCellsInRow[cellI]);
                 }
             }
 
