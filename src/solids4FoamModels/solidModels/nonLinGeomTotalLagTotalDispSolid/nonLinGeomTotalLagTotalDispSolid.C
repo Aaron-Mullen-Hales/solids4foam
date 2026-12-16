@@ -1016,15 +1016,34 @@ label nonLinGeomTotalLagTotalDispSolid::initialiseJacobian(Mat& jac)
         );
     }
 
-    // Initialise based on compact stencil fvMesh
-    const label status =
-        foamPetscSnesHelper::initialiseJacobian(jac, mesh(), blockSize_);
-
-    if
-    (
+    const bool compactSparse =
         compactStatePtr_.valid()
-     && compactStatePtr_->sparsePreconditioningMatrix()
-    )
+     && compactStatePtr_->sparsePreconditioningMatrix();
+
+    // Compact variational, displacement-only, serial: the matrix is
+    // preallocated below for its non-zero pattern only. The generic
+    // preallocation (whole blockSize x blockSize blocks for the cell and its
+    // face neighbours) is skipped: it is replaced at once, and its entry
+    // count, nCells*blockSize*blockSize*(1 + face neighbours), exceeds the
+    // 32-bit PetscInt for large meshes (p = 3, hex 45^3: 2.25e9)
+    label status = 0;
+    if (compactSparse && !solvePressure() && !Pstream::parRun())
+    {
+        const label n = mesh().nCells()*blockSize_;
+        AssertPETSc(MatCreate(PETSC_COMM_WORLD, &jac));
+        AssertPETSc(MatSetFromOptions(jac));
+        AssertPETSc(MatSetSizes(jac, n, n, n, n));
+        AssertPETSc(MatSetType(jac, MATMPIAIJ));
+        AssertPETSc(MatSetBlockSize(jac, blockSize_));
+    }
+    else
+    {
+        // Initialise based on compact stencil fvMesh
+        status =
+            foamPetscSnesHelper::initialiseJacobian(jac, mesh(), blockSize_);
+    }
+
+    if (compactSparse)
     {
         // Compact variational: the cell blocks are inserted whole
         // (blockSize x blockSize), but only their non-zero entries are kept;
