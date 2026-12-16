@@ -18,9 +18,18 @@ COLUMNS = ["method", "mesh", "N", "p", "status", "verified", "cells",
            "steps_converged", "steps", "newton_its", "krylov_its", "snes_reasons",
            "fnorm_final", "snes_rtol", "snes_atol", "snes_stol",
            "D_L1", "D_L2", "D_Linf", "sigma_L1", "sigma_L2", "sigma_Linf",
-           "wall_s", "peak_rss_MB", "exit_code", "host", "cpu", "slurm_job",
+           "wall_s", "cpu_s", "peak_rss_MB", "exit_code", "host", "cpu", "slurm_job",
            "solver_rev", "note"]
 NORMS = ["D_L1", "D_L2", "D_Linf", "sigma_L1", "sigma_L2", "sigma_Linf"]
+
+
+def execution_time(case):
+    """last OpenFOAM ExecutionTime (CPU seconds of the solver, without the
+    process start-up) in the log, or "" """
+    log = Path(case) / "log.solids4Foam"
+    m = re.findall(r"^ExecutionTime = (\S+) s", log.read_text(errors="replace"), re.M) \
+        if log.exists() else []
+    return m[-1] if m else ""
 
 
 def verify(case, r):
@@ -55,6 +64,7 @@ def main():
              host=host.group(1) if host else "", cpu=host.group(2) if host else "",
              slurm_job=host.group(3) if host else "",
              solver_rev=(rev.group(1) + " modified)") if rev else "")
+    r["cpu_s"] = execution_time(case)
     r["verified"] = verify(case, r)
     with open(Path(case) / "run.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=COLUMNS, extrasaction="ignore")

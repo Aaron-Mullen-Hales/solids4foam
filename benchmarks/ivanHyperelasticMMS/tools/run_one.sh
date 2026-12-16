@@ -36,14 +36,14 @@ cp "$BENCH/methods/$method/fvSolution" "$dir/system/fvSolution"
 cp -R "$meshDir/constant/polyMesh" "$dir/constant/"
 grep -q "polynomialOrder *$p;" "$dir/constant/solidProperties" || { echo "polynomialOrder not set" >&2; exit 2; }
 # PREDICTOR=no|yes overrides the method's "predictor" entry (the upstream
-# k-exact/MLS dictionaries use yes; compact does not support it and uses no),
+# k-exact/MLS dictionaries and compact2_fast use yes; compact1 does not support
+# it, and compact2 keeps no as in the first runs),
 # e.g. to compare every method with the same solver settings
 if [ -n "${PREDICTOR:-}" ]; then
     sed -i.bak -E "s/^( *predictor +)(yes|no);/\1$PREDICTOR;/" "$dir/constant/solidProperties"
     rm -f "$dir/constant/solidProperties.bak"
     grep -qE "^ *predictor +$PREDICTOR;" "$dir/constant/solidProperties" || { echo "predictor not set" >&2; exit 2; }
 fi
-
 
 cpu=$( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p'; sysctl -n machdep.cpu.brand_string 2>/dev/null) | head -1)
 rev=$(git -C "$SOLIDS4FOAM_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)

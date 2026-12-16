@@ -10,7 +10,8 @@ same meshes, error against h = (1/cells)^(1/3), with a reference slope h^(p+1)
 results/plots/wall_time_<hex|tet>.png: wall time against cells (diagnostic:
 one core per case, but node load and CPU type are not controlled).
 results/plots/time_vs_error_<hex|tet>[_Linf].png (and .pdf): displacement
-error against wall time, one graph per mesh type; colour = method, marker = p,
+error against the solver's CPU time (OpenFOAM ExecutionTime, serial; wall
+time where a case has none), one graph per mesh type; colour = method, marker = p,
 each line from the coarsest to the finest mesh. Cases reused from the laptop
 study (source column) are drawn with open markers.
 """
@@ -26,12 +27,14 @@ import matplotlib.pyplot as plt
 BENCH = Path(__file__).resolve().parent.parent
 RES = Path(os.environ.get("RESULTS_DIR", BENCH / "results"))
 OUT = RES / "plots"
-METHODS = ["compact1", "compact2", "kexact", "mls"]          # fixed order
+METHODS = ["compact1", "compact2", "compact2_fast", "kexact", "mls"]   # fixed order
 LABEL = {"compact1": "Compact 1 (coupled)", "compact2": "Compact 2 (eliminated)",
+         "compact2_fast": "Compact 2, fast settings",
          "kexact": "k-exact LS", "mls": "MLS"}
 # Okabe-Ito colours (colour-blind safe) plus marker and line style per method
 STYLE = {"compact1": dict(color="#0072B2", marker="o", ls="-", mfc="none", ms=7),
          "compact2": dict(color="#D55E00", marker="x", ls="--", ms=7),
+         "compact2_fast": dict(color="#E69F00", marker="D", ls="--", mfc="none", ms=6),
          "kexact": dict(color="#009E73", marker="s", ls="-.", mfc="none", ms=6),
          "mls": dict(color="#CC79A7", marker="^", ls=":", mfc="none", ms=6)}
 
@@ -88,7 +91,7 @@ for mesh in ("hex", "tet"):
                     handles.append(hd); labels.append(lb)
         order = [labels.index(LABEL[m]) for m in METHODS if LABEL[m] in labels]
         fig.legend([handles[k] for k in order], [labels[k] for k in order],
-                   loc="outside upper center", ncol=4, frameon=False)
+                   loc="outside upper center", ncol=3, frameon=False)
         fig.suptitle(f"Neo-Hookean manufactured solution, {mesh} meshes, {norm} error norms "
                      "(serial, same meshes for every method)", fontsize=11)
         for ext in ("png", "pdf"):
@@ -124,11 +127,12 @@ for mesh in ("hex", "tet"):
         any_data = False
         for m in METHODS:
             for p in ("1", "2", "3"):
-                s = [r for r in series.get((mesh, m, p), []) if r.get("wall_s")]
+                s = [r for r in series.get((mesh, m, p), []) if r.get("cpu_s") or r.get("wall_s")]
                 if not s:
                     continue
                 any_data = True
-                xs, ys = [float(r["wall_s"]) for r in s], [float(r[f"D_{norm}"]) for r in s]
+                xs = [float(r.get("cpu_s") or r["wall_s"]) for r in s]
+                ys = [float(r[f"D_{norm}"]) for r in s]
                 c = STYLE[m]["color"]
                 ax.loglog(xs, ys, color=c, lw=1.3, ls="-", zorder=2)
                 for r, x, y in zip(s, xs, ys):
@@ -148,7 +152,7 @@ for mesh in ("hex", "tet"):
         leg = ax.legend(handles=h1, loc="upper right", frameon=False, title="method")
         ax.add_artist(leg)
         ax.legend(handles=h2, loc="lower left", frameon=False, title="order")
-        ax.set_xlabel("wall time [s] (serial, one core per case; diagnostic)")
+        ax.set_xlabel("solver CPU time [s] (OpenFOAM ExecutionTime; serial, one core per case)")
         ax.set_ylabel(f"displacement error, {norm} [m]")
         ax.set_title(f"Neo-Hookean manufactured solution, {mesh} meshes: "
                      f"displacement error ({norm}) vs time", fontsize=11)

@@ -18,7 +18,7 @@ RUN_ROOT="$WORK_ROOT/runs"
 
 HEX_N="5 10 15 20 25 30 35 40 45"
 TET_N="5 10 15 20 25 30 35"
-METHODS="compact1 compact2 kexact mls"
+METHODS="compact1 compact2 compact2_fast kexact mls"
 
 mesh_list() { case $1 in hex) echo $HEX_N ;; tet) echo $TET_N ;; esac; }
 

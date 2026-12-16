@@ -26,12 +26,13 @@ results/:
 import csv
 import math
 import os
+import sys
 from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent.parent
 WORK = Path(os.environ.get("WORK_ROOT", BENCH / "work"))
 RES = Path(os.environ.get("RESULTS_DIR", BENCH / "results"))
-METHODS = ["compact1", "compact2", "kexact", "mls"]
+METHODS = ["compact1", "compact2", "compact2_fast", "kexact", "mls"]
 MESHES = {"hex": [5, 10, 15, 20, 25, 30, 35, 40, 45], "tet": [5, 10, 15, 20, 25, 30, 35]}
 NORMS = ["D_L1", "D_L2", "D_Linf", "sigma_L1", "sigma_L2", "sigma_Linf"]
 
@@ -72,6 +73,10 @@ def main():
                         cols = cols or list(r.keys())
                         r["run_dir"] = str(d.relative_to(WORK))
                         r["source"] = "this benchmark"
+                        if not r.get("cpu_s"):      # run.csv from before the cpu_s column
+                            sys.path.insert(0, str(BENCH / "tools"))
+                            from parse_run import execution_time
+                            r["cpu_s"] = execution_time(d)
                     elif (a.reuse_laptop and (m, mesh, N, str(p)) in laptop
                           and str(laptop[(m, mesh, N, str(p))]["cells"]) == str(cells.get((mesh, N)))):
                         L = laptop[(m, mesh, N, str(p))]
@@ -91,7 +96,10 @@ def main():
                                  verified="no: " + status, cells=cells.get((mesh, N), ""),
                                  run_dir="", source="")
                     rows.append(r)
-    cols = (cols or ["method", "mesh", "N", "p", "status", "verified", "cells"] + NORMS) + ["source", "run_dir"]
+    cols = (cols or ["method", "mesh", "N", "p", "status", "verified", "cells"] + NORMS)
+    if "cpu_s" not in cols:
+        cols.insert(cols.index("wall_s") + 1 if "wall_s" in cols else len(cols), "cpu_s")
+    cols += ["source", "run_dir"]
     with open(RES / "benchmark_runs.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -129,6 +137,11 @@ def main():
         if m == "compact1" and ("compact2", mesh, N, p) in key:
             checks.append(dict(check="compact1_vs_compact2", mesh=mesh, N=N, p=p,
                                method="compact1/compact2", cells=r["cells"],
+                               max_rel_diff=f"{reldiff(r, key[('compact2', mesh, N, p)]):.2e}"))
+    for (m, mesh, N, p), r in sorted(key.items()):
+        if m == "compact2_fast" and ("compact2", mesh, N, p) in key:
+            checks.append(dict(check="compact2_fast_vs_compact2", mesh=mesh, N=N, p=p,
+                               method="compact2_fast/compact2", cells=r["cells"],
                                max_rel_diff=f"{reldiff(r, key[('compact2', mesh, N, p)]):.2e}"))
     lap = BENCH / "reference" / "laptop_compact_rows.csv"
     if lap.exists():
