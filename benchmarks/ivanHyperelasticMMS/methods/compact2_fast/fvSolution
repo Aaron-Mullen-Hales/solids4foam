@@ -48,7 +48,7 @@ solvers
             sub_pc_type                     lu;
             snes_lag_preconditioner_persists true;
             snes_lag_preconditioner         "-2";
-            compact_displacement_coeff_pc_type icc;
+            compact_displacement_coeff_pc_type ilu;
         }
     }
 }

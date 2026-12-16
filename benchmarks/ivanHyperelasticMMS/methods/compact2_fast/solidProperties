@@ -31,9 +31,11 @@ FoamFile
 //   - predictor yes (as k-exact/MLS): Compact 2 recomputes the coefficients
 //     from the cell averages at every residual, so the displacement predictor
 //     applies (Compact 1 still refuses it)
-//   - coefficient solve: CG + ICC(0) on the symmetric (SBAIJ) Hessian, set in
-//     fvSolution (compact_displacement_coeff_pc_type icc), warm-started from
-//     the previous solution of each component; the same true-residual test
+//   - coefficient solve: CG + block ILU(0) on the SeqBAIJ Hessian, set in
+//     fvSolution (compact_displacement_coeff_pc_type ilu), warm-started from
+//     the previous solution of each component; the same true-residual test.
+//     Lower-memory alternative (about 20 % slower): storage symmetric with
+//     pc_type icc (methods/c2sw_icc)
 
 solidModel     nonLinearGeometryTotalLagrangianTotalDisplacement;
 
@@ -69,15 +71,14 @@ nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
 
     predictor           yes;
 
-    // Coefficient solve of the eliminated system: PETSc CG + ICC(0) (see
-    // fvSolution) on the symmetric SeqSBAIJ Hessian, true-residual tolerance
-    // 1e-14, warm start from the previous solution
+    // Coefficient solve of the eliminated system: PETSc CG + block ILU(0)
+    // (see fvSolution) on the SeqBAIJ Hessian, true-residual tolerance 1e-14,
+    // warm start from the previous solution
     compactCoefficientSolver
     {
         method    petsc;
         tolerance 1e-14;
         maxIter   2000;
-        storage   symmetric;
         warmStart yes;
     }
 }
