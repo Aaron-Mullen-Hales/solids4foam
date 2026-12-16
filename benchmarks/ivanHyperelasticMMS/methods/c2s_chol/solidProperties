@@ -1,0 +1,79 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| solids4foam: solid mechanics and fluid-solid interaction simulations        |
+| Version:     v2.4                                                           |
+| Web:         https://solids4foam.github.io                                  |
+| Disclaimer:  This offering is not approved or endorsed by OpenCFD Limited,  |
+|              producer and distributor of the OpenFOAM software via          |
+|              www.openfoam.com, and owner of the OPENFOAM® and OpenCFD®      |
+|              trade marks.                                                   |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant";
+    object      solidProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Common setup of both compact variants. run.sh writes constant/solidProperties
+// from this file, replacing POLYNOMIAL_ORDER (1, 2 or 3) and
+// eliminated (coupled = Compact 1, eliminated = Compact 2).
+// Differences from the upstream highOrder-* dictionaries (see README.md):
+//   - displacement reconstruction compactVariational (no least-squares stencil
+//     or weight function: the compact functional uses face neighbours only)
+//   - the same momentum alpha stabilisation as the upstream dictionaries
+//     (alpha, scaleFactor 0.1: highOrder-* set it, the second-order
+//     petscSnes/segregated cases get it as the solids4foam default), switched
+//     on for the compact scheme with compactMomentumStabilisation (compact
+//     ignores the momentum stabilisation otherwise; p = 1 requires it)
+//   - predictor no: the compact formulation refuses the displacement
+//     predictor (it changes only the initial guess of each load increment)
+
+solidModel     nonLinearGeometryTotalLagrangianTotalDisplacement;
+
+nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
+{
+    solutionAlgorithm   PETScSNES;
+
+    highOrderCoeffs
+    {
+        highOrderJacobian false;
+        highOrderResidual true;
+
+        displacement
+        {
+            type            compactVariational;
+            polynomialOrder POLYNOMIAL_ORDER;
+        }
+    }
+
+    stabilisation
+    {
+        momentum
+        {
+            type        alpha;
+            scaleFactor 0.1;
+        }
+    }
+
+    compactCoefficientSolve eliminated;
+
+    // Apply stabilisation.momentum to the compact scheme too
+    compactMomentumStabilisation yes;
+
+    predictor           no;
+
+    // Coefficient solve of the eliminated system: PETSc CG + point-block
+    // Jacobi on the SeqBAIJ Hessian, true-residual tolerance 1e-14
+    compactCoefficientSolver
+    {
+        method    petsc;
+        tolerance 1e-14;
+        maxIter   2000;
+        storage symmetric;
+    }
+}
+
+// ************************************************************************* //
