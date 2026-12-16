@@ -90,6 +90,11 @@ struct Foam::compactCoefficientSolver::linearSystem
     //- Previous solution of each component (warmStart)
     std::vector<Vec> warm;
 
+    //- Batched solve (batched): one column per component
+    Mat Xb = nullptr, Bb = nullptr, Rb = nullptr, Zb = nullptr, Pb = nullptr,
+        APb = nullptr;
+    PetscInt nBatch = 0;
+
     ~linearSystem()
     {
         PetscBool finalised = PETSC_FALSE;
@@ -105,6 +110,10 @@ struct Foam::compactCoefficientSolver::linearSystem
             for (Vec& w : warm)
             {
                 if (w) VecDestroy(&w);
+            }
+            for (Mat* m : {&Xb, &Bb, &Rb, &Zb, &Pb, &APb})
+            {
+                if (*m) MatDestroy(m);
             }
             if (options) PetscOptionsDestroy(&options);
         }
@@ -194,6 +203,11 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     tolerance_(controls.lookupOrDefault<scalar>("tolerance", 1e-14)),
     maxIter_(controls.lookupOrDefault<label>("maxIter", 1000)),
     warmStart_(petsc_ && controls.lookupOrDefault<Switch>("warmStart", false)),
+    batched_
+    (
+        petsc_ && !symmetricStorage_
+     && controls.lookupOrDefault<Switch>("batched", false)
+    ),
     currentComponent_(0),
     nIterations_(0),
     maxIterations_(0),
@@ -1003,6 +1017,15 @@ void Foam::compactCoefficientSolver::solve
         c[coeffI] = vector::zero;
     }
 
+#ifdef USE_PETSC
+    if (batched_ && components.size() > 1)
+    {
+        solvePetscBatched(r, c, components);
+        solveSeconds_ += secondsSince(start);
+        return;
+    }
+#endif
+
     forAll(components, i)
     {
         const direction cmpt = components[i];
@@ -1494,7 +1517,260 @@ void Foam::compactCoefficientSolver::setUpPetsc()
         << ", PC " << pcType << ", norm " << KSPNormTypes[normType]
         << ", prefix " << prefix
         << (warmStart_ ? ", warm start (previous solution)" : ", from zero")
+        << (batched_ ? ", components batched (one matrix-matrix product per iteration)" : "")
         << endl;
+#endif
+}
+
+
+void Foam::compactCoefficientSolver::solvePetscBatched
+(
+    const List<vectorField>& r,
+    List<vectorField>& c,
+    const labelList& components
+) const
+{
+#ifdef USE_PETSC
+    // Preconditioned conjugate gradients for every component at once: the
+    // same iteration and stopping test as solvePetsc (absolute tolerance
+    // tolerance*|b| on the unpreconditioned residual, then the true
+    // residual, recomputed, with at most two restarts from it), but the
+    // products with the shared matrix A are one matrix-matrix product over
+    // the components (A is read once per iteration instead of once per
+    // component). The preconditioner is the KSP's, applied column by column
+    linearSystem& sys = *systemPtr_;
+    const PetscInt nc = components.size();
+    const PetscInt n = size();
+
+    if (sys.nBatch != nc)
+    {
+        for (Mat* m : {&sys.Xb, &sys.Bb, &sys.Rb, &sys.Zb, &sys.Pb, &sys.APb})
+        {
+            if (*m) AssertPETSc(MatDestroy(m));
+        }
+        for (Mat* m : {&sys.Xb, &sys.Bb, &sys.Rb, &sys.Zb, &sys.Pb})
+        {
+            AssertPETSc(MatCreateSeqDense(PETSC_COMM_SELF, n, nc, nullptr, m));
+        }
+        AssertPETSc
+        (
+            MatMatMult(sys.pA, sys.Pb, MAT_INITIAL_MATRIX, PETSC_DEFAULT, &sys.APb)
+        );
+        sys.nBatch = nc;
+    }
+
+    PC pc = nullptr;
+    AssertPETSc(KSPGetPC(sys.ksp, &pc));
+
+    // Right-hand sides b = -r and initial guesses (warm start or zero)
+    {
+        PetscScalar* bv = nullptr;
+        PetscScalar* xv = nullptr;
+        PetscInt ldb = 0, ldx = 0;
+        AssertPETSc(MatDenseGetArray(sys.Bb, &bv));
+        AssertPETSc(MatDenseGetLDA(sys.Bb, &ldb));
+        AssertPETSc(MatDenseGetArray(sys.Xb, &xv));
+        AssertPETSc(MatDenseGetLDA(sys.Xb, &ldx));
+        for (PetscInt j = 0; j < nc; ++j)
+        {
+            const direction cmpt = components[j];
+            for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+            {
+                const vectorField& rc = r[coeffI];
+                for (label cellI = 0; cellI < nCells_; ++cellI)
+                {
+                    bv[j*ldb + index(cellI, coeffI)] = -rc[cellI][cmpt];
+                }
+            }
+            for (PetscInt i = 0; i < n; ++i)
+            {
+                xv[j*ldx + i] = 0;
+            }
+            if (warmStart_)
+            {
+                if (label(sys.warm.size()) <= label(cmpt))
+                {
+                    sys.warm.resize(cmpt + 1, nullptr);
+                }
+                if (sys.warm[cmpt])
+                {
+                    const PetscScalar* wv = nullptr;
+                    AssertPETSc(VecGetArrayRead(sys.warm[cmpt], &wv));
+                    for (PetscInt i = 0; i < n; ++i)
+                    {
+                        xv[j*ldx + i] = wv[i];
+                    }
+                    AssertPETSc(VecRestoreArrayRead(sys.warm[cmpt], &wv));
+                }
+            }
+        }
+        AssertPETSc(MatDenseRestoreArray(sys.Xb, &xv));
+        AssertPETSc(MatDenseRestoreArray(sys.Bb, &bv));
+    }
+
+    std::vector<PetscReal> bNorm(nc), target(nc), rNorm(nc), rz(nc);
+    std::vector<label> its(nc, 0);
+    std::vector<bool> active(nc);
+    {
+        Vec bj;
+        for (PetscInt j = 0; j < nc; ++j)
+        {
+            AssertPETSc(MatDenseGetColumnVecRead(sys.Bb, j, &bj));
+            AssertPETSc(VecNorm(bj, NORM_2, &bNorm[j]));
+            AssertPETSc(MatDenseRestoreColumnVecRead(sys.Bb, j, &bj));
+            target[j] = tolerance_*bNorm[j];
+        }
+    }
+
+    // True residual R = B - A X and its column norms
+    auto trueResidual = [&]()
+    {
+        AssertPETSc(MatMatMult(sys.pA, sys.Xb, MAT_REUSE_MATRIX, PETSC_DEFAULT, &sys.APb));
+        AssertPETSc(MatCopy(sys.Bb, sys.Rb, SAME_NONZERO_PATTERN));
+        AssertPETSc(MatAXPY(sys.Rb, -1.0, sys.APb, SAME_NONZERO_PATTERN));
+        Vec rj;
+        for (PetscInt j = 0; j < nc; ++j)
+        {
+            AssertPETSc(MatDenseGetColumnVecRead(sys.Rb, j, &rj));
+            AssertPETSc(VecNorm(rj, NORM_2, &rNorm[j]));
+            AssertPETSc(MatDenseRestoreColumnVecRead(sys.Rb, j, &rj));
+        }
+    };
+
+    trueResidual();
+
+    for (label round = 0; round < 3; ++round)
+    {
+        // Start (or restart) every unconverged column from its residual
+        bool any = false;
+        for (PetscInt j = 0; j < nc; ++j)
+        {
+            active[j] = bNorm[j] > 0 && rNorm[j] > target[j] && its[j] < maxIter_;
+            any = any || active[j];
+
+            Vec rj, zj, pj;
+            AssertPETSc(MatDenseGetColumnVec(sys.Pb, j, &pj));
+            if (active[j])
+            {
+                AssertPETSc(MatDenseGetColumnVecRead(sys.Rb, j, &rj));
+                AssertPETSc(MatDenseGetColumnVec(sys.Zb, j, &zj));
+                AssertPETSc(PCApply(pc, rj, zj));
+                AssertPETSc(VecDot(rj, zj, &rz[j]));
+                AssertPETSc(VecCopy(zj, pj));
+                AssertPETSc(MatDenseRestoreColumnVec(sys.Zb, j, &zj));
+                AssertPETSc(MatDenseRestoreColumnVecRead(sys.Rb, j, &rj));
+            }
+            else
+            {
+                AssertPETSc(VecSet(pj, 0.0));
+            }
+            AssertPETSc(MatDenseRestoreColumnVec(sys.Pb, j, &pj));
+        }
+        if (!any)
+        {
+            break;
+        }
+
+        while (any)
+        {
+            AssertPETSc(MatMatMult(sys.pA, sys.Pb, MAT_REUSE_MATRIX, PETSC_DEFAULT, &sys.APb));
+
+            any = false;
+            for (PetscInt j = 0; j < nc; ++j)
+            {
+                if (!active[j])
+                {
+                    continue;
+                }
+                Vec xj, rj, zj, pj, apj;
+                AssertPETSc(MatDenseGetColumnVec(sys.Xb, j, &xj));
+                AssertPETSc(MatDenseGetColumnVec(sys.Rb, j, &rj));
+                AssertPETSc(MatDenseGetColumnVec(sys.Zb, j, &zj));
+                AssertPETSc(MatDenseGetColumnVec(sys.Pb, j, &pj));
+                AssertPETSc(MatDenseGetColumnVecRead(sys.APb, j, &apj));
+
+                PetscScalar pAp = 0;
+                AssertPETSc(VecDot(pj, apj, &pAp));
+                const PetscScalar alpha = rz[j]/pAp;
+                AssertPETSc(VecAXPY(xj, alpha, pj));
+                AssertPETSc(VecAXPY(rj, -alpha, apj));
+                AssertPETSc(VecNorm(rj, NORM_2, &rNorm[j]));
+                ++its[j];
+
+                if (rNorm[j] <= target[j] || its[j] >= maxIter_)
+                {
+                    active[j] = false;
+                    AssertPETSc(VecSet(pj, 0.0));
+                }
+                else
+                {
+                    AssertPETSc(PCApply(pc, rj, zj));
+                    PetscScalar rzNew = 0;
+                    AssertPETSc(VecDot(rj, zj, &rzNew));
+                    AssertPETSc(VecAYPX(pj, rzNew/rz[j], zj));
+                    rz[j] = rzNew;
+                    any = true;
+                }
+
+                AssertPETSc(MatDenseRestoreColumnVecRead(sys.APb, j, &apj));
+                AssertPETSc(MatDenseRestoreColumnVec(sys.Pb, j, &pj));
+                AssertPETSc(MatDenseRestoreColumnVec(sys.Zb, j, &zj));
+                AssertPETSc(MatDenseRestoreColumnVec(sys.Rb, j, &rj));
+                AssertPETSc(MatDenseRestoreColumnVec(sys.Xb, j, &xj));
+            }
+        }
+
+        trueResidual();
+    }
+
+    // Solutions, warm-start copies and statistics
+    c.setSize(nCoeff_);
+    forAll(c, coeffI)
+    {
+        c[coeffI].setSize(nCells_);
+        c[coeffI] = vector::zero;
+    }
+    const PetscScalar* xv = nullptr;
+    PetscInt ldx = 0;
+    AssertPETSc(MatDenseGetArrayRead(sys.Xb, &xv));
+    AssertPETSc(MatDenseGetLDA(sys.Xb, &ldx));
+    for (PetscInt j = 0; j < nc; ++j)
+    {
+        const direction cmpt = components[j];
+        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+        {
+            vectorField& cc = c[coeffI];
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                cc[cellI][cmpt] = xv[j*ldx + index(cellI, coeffI)];
+            }
+        }
+        if (warmStart_)
+        {
+            if (!sys.warm[cmpt])
+            {
+                AssertPETSc(VecDuplicate(sys.b, &sys.warm[cmpt]));
+            }
+            PetscScalar* wv = nullptr;
+            AssertPETSc(VecGetArray(sys.warm[cmpt], &wv));
+            for (PetscInt i = 0; i < n; ++i)
+            {
+                wv[i] = xv[j*ldx + i];
+            }
+            AssertPETSc(VecRestoreArray(sys.warm[cmpt], &wv));
+        }
+
+        nIterations_ += its[j];
+        maxIterations_ = max(maxIterations_, its[j]);
+        const scalar relative = bNorm[j] > 0 ? rNorm[j]/bNorm[j] : 0;
+        maxRelativeResidual_ = max(maxRelativeResidual_, relative);
+        if (bNorm[j] > 0 && rNorm[j] > target[j])
+        {
+            ++nNotConverged_;
+        }
+        ++nSolves_;
+    }
+    AssertPETSc(MatDenseRestoreArrayRead(sys.Xb, &xv));
 #endif
 }
 

@@ -79,6 +79,9 @@ nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
         method    petsc;
         tolerance 1e-14;
         maxIter   2000;
+        // the three displacement components solved together: one
+        // matrix-matrix product with the shared Hessian per CG iteration
+        batched   yes;
         warmStart yes;
     }
 }

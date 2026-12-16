@@ -193,6 +193,12 @@ class compactCoefficientSolver
         //  stopping test (|A c + R(0)| <= tolerance |R(0)|) is unchanged
         const bool warmStart_;
 
+        //- PETSc method: solve the components together (one conjugate-
+        //  gradient iteration for all of them, with one matrix-matrix
+        //  product on the shared matrix) instead of one after the other
+        //  (compactCoefficientSolver { batched yes; }; full storage only)
+        const bool batched_;
+
         //- Component of the solve in progress (for warmStart)
         mutable label currentComponent_;
 
@@ -252,6 +258,14 @@ class compactCoefficientSolver
         //- PETSc method: x = -A^-1 r into the work vectors; returns the
         //  relative true residual
         scalar solvePetsc(const label component) const;
+
+        //- Batched PETSc solve of the given components (batched_)
+        void solvePetscBatched
+        (
+            const List<vectorField>& r,
+            List<vectorField>& c,
+            const labelList& components
+        ) const;
 
         //- Disallow default bitwise copy construct
         compactCoefficientSolver(const compactCoefficientSolver&);

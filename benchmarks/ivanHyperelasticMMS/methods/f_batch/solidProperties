@@ -1,0 +1,87 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| solids4foam: solid mechanics and fluid-solid interaction simulations        |
+| Version:     v2.4                                                           |
+| Web:         https://solids4foam.github.io                                  |
+| Disclaimer:  This offering is not approved or endorsed by OpenCFD Limited,  |
+|              producer and distributor of the OpenFOAM software via          |
+|              www.openfoam.com, and owner of the OPENFOAM® and OpenCFD®      |
+|              trade marks.                                                   |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant";
+    object      solidProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+// Common setup of both compact variants. run.sh writes constant/solidProperties
+// from this file, replacing POLYNOMIAL_ORDER (1, 2 or 3) and
+// eliminated (coupled = Compact 1, eliminated = Compact 2).
+// Differences from the upstream highOrder-* dictionaries (see README.md):
+//   - displacement reconstruction compactVariational (no least-squares stencil
+//     or weight function: the compact functional uses face neighbours only)
+//   - the same momentum alpha stabilisation as the upstream dictionaries
+//     (alpha, scaleFactor 0.1: highOrder-* set it, the second-order
+//     petscSnes/segregated cases get it as the solids4foam default), switched
+//     on for the compact scheme with compactMomentumStabilisation (compact
+//     ignores the momentum stabilisation otherwise; p = 1 requires it)
+//   - predictor yes (as k-exact/MLS): Compact 2 recomputes the coefficients
+//     from the cell averages at every residual, so the displacement predictor
+//     applies (Compact 1 still refuses it)
+//   - coefficient solve: CG + block ILU(0) on the SeqBAIJ Hessian, set in
+//     fvSolution (compact_displacement_coeff_pc_type ilu), warm-started from
+//     the previous solution of each component; the same true-residual test.
+//     Lower-memory alternative (about 20 % slower): storage symmetric with
+//     pc_type icc (methods/c2sw_icc)
+
+solidModel     nonLinearGeometryTotalLagrangianTotalDisplacement;
+
+nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
+{
+    solutionAlgorithm   PETScSNES;
+
+    highOrderCoeffs
+    {
+        highOrderJacobian false;
+        highOrderResidual true;
+
+        displacement
+        {
+            type            compactVariational;
+            polynomialOrder POLYNOMIAL_ORDER;
+        }
+    }
+
+    stabilisation
+    {
+        momentum
+        {
+            type        alpha;
+            scaleFactor 0.1;
+        }
+    }
+
+    compactCoefficientSolve eliminated;
+
+    // Apply stabilisation.momentum to the compact scheme too
+    compactMomentumStabilisation yes;
+
+    predictor           yes;
+
+    // Coefficient solve of the eliminated system: PETSc CG + block ILU(0)
+    // (see fvSolution) on the SeqBAIJ Hessian, true-residual tolerance 1e-14,
+    // warm start from the previous solution
+    compactCoefficientSolver
+    {
+        method    petsc;
+        tolerance 1e-14;
+        maxIter   2000;
+        batched yes;
+        warmStart yes;
+    }
+}
+
+// ************************************************************************* //

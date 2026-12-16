@@ -48,6 +48,8 @@ solvers
             sub_pc_type                     lu;
             snes_lag_preconditioner_persists true;
             snes_lag_preconditioner         "-2";
+            // ILU(1) of the coefficient Hessian (fewer CG iterations than ILU(0))
+            compact_displacement_coeff_pc_factor_levels "1";
             compact_displacement_coeff_pc_type ilu;
         }
     }
