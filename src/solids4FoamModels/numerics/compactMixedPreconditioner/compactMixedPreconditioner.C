@@ -24,6 +24,7 @@ License
 #include "Ostream.H"
 #include "IOstreams.H"
 #include "petscErrorHandling.H"
+#include "compactCoefficientSolver.H"
 #include <petsctime.h>
 
 // * * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * //
@@ -49,6 +50,7 @@ Foam::compactMixedPreconditioner::compactMixedPreconditioner
     Ascalar_(nullptr),
     nComponents_(0),
     coeffScale_(1),
+    scalarSolver_(nullptr),
     sr_(nullptr),
     sy_(nullptr),
     ru_(nullptr),
@@ -205,7 +207,8 @@ void Foam::compactMixedPreconditioner::setScalarCoefficientMatrix
 (
     Mat A,
     const label nComponents,
-    const scalar scale
+    const scalar scale,
+    const compactCoefficientSolver* solver
 )
 {
     if (kspC_)
@@ -236,6 +239,8 @@ void Foam::compactMixedPreconditioner::setScalarCoefficientMatrix
     Ascalar_ = A;
     nComponents_ = nComponents;
     coeffScale_ = scale;
+    scalarSolver_ =
+        (solver && solver->symmetricStorage()) ? solver : nullptr;
 }
 
 
@@ -281,6 +286,12 @@ Foam::label Foam::compactMixedPreconditioner::setUp(PC pc)
 
         makeKsp(Puu_, kspU_, "compact_uu_");
         makeKsp(Mc, kspC_, "compact_cc_");
+        if (Ascalar_ && scalarSolver_)
+        {
+            // A stored symmetric (SBAIJ): pbjacobi is not available for it;
+            // the same cell-block Jacobi as a shell
+            scalarSolver_->setBlockJacobiPC(kspC_);
+        }
 
         AssertPETSc(MatCreateVecs(Puu_, &ru_, &yu_));
         AssertPETSc(VecDuplicate(ru_, &tu_));

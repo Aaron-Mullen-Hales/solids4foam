@@ -179,6 +179,11 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     method_(readMethod(controls)),
     iterative_(method_ == "iterative"),
     petsc_(method_ == "petsc"),
+    symmetricStorage_
+    (
+        petsc_
+     && controls.lookupOrDefault<word>("storage", "full") == "symmetric"
+    ),
     tolerance_(controls.lookupOrDefault<scalar>("tolerance", 1e-14)),
     maxIter_(controls.lookupOrDefault<label>("maxIter", 1000)),
     nIterations_(0),
@@ -225,21 +230,63 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
                 << abort(FatalError);
         }
 
+        const word storage =
+            controls.lookupOrDefault<word>("storage", "full");
+        if (storage != "full" && storage != "symmetric")
+        {
+            FatalErrorInFunction
+                << "compactCoefficientSolver storage " << storage
+                << ": use full or symmetric" << abort(FatalError);
+        }
+
         std::vector<PetscInt> nnz(nCells_, 1);
         for (label faceI = 0; faceI < mesh.nInternalFaces(); ++faceI)
         {
-            ++nnz[owner[faceI]];
-            ++nnz[neighbour[faceI]];
+            if (symmetricStorage_)
+            {
+                // upper triangle: the face block in the row of the lower
+                // cell index
+                ++nnz[min(owner[faceI], neighbour[faceI])];
+            }
+            else
+            {
+                ++nnz[owner[faceI]];
+                ++nnz[neighbour[faceI]];
+            }
         }
 
-        AssertPETSc
-        (
-            MatCreateSeqBAIJ
+        if (symmetricStorage_)
+        {
+            AssertPETSc
             (
-                PETSC_COMM_SELF, n, size(), size(), 0, nnz.data(),
-                &systemPtr_->pA
-            )
-        );
+                MatCreateSeqSBAIJ
+                (
+                    PETSC_COMM_SELF, n, size(), size(), 0, nnz.data(),
+                    &systemPtr_->pA
+                )
+            );
+            AssertPETSc
+            (
+                MatSetOption
+                (
+                    systemPtr_->pA, MAT_IGNORE_LOWER_TRIANGULAR, PETSC_TRUE
+                )
+            );
+            // the diagonal blocks also go here, for the block-Jacobi
+            // preconditioner (Cholesky factors, in place, in setUpPetsc)
+            systemPtr_->diagChol.assign(size_t(nCells_)*size_t(n*n), 0.0);
+        }
+        else
+        {
+            AssertPETSc
+            (
+                MatCreateSeqBAIJ
+                (
+                    PETSC_COMM_SELF, n, size(), size(), 0, nnz.data(),
+                    &systemPtr_->pA
+                )
+            );
+        }
         AssertPETSc
         (
             MatSetOption
@@ -645,6 +692,51 @@ Mat Foam::compactCoefficientSolver::petscMatrix() const
 
     return systemPtr_->pA;
 }
+
+
+void Foam::compactCoefficientSolver::setBlockJacobiPC(KSP ksp) const
+{
+    if (!symmetricStorage_)
+    {
+        FatalErrorInFunction
+            << "setBlockJacobiPC needs compactCoefficientSolver "
+            << "{ method petsc; storage symmetric; }" << abort(FatalError);
+    }
+
+    PC pc;
+    AssertPETSc(KSPGetPC(ksp, &pc));
+    AssertPETSc(PCSetType(pc, PCSHELL));
+    AssertPETSc
+    (
+        PCShellSetContext(pc, const_cast<compactCoefficientSolver*>(this))
+    );
+    AssertPETSc
+    (
+        PCShellSetName(pc, "cell-block Jacobi (Cholesky of diagonal blocks)")
+    );
+    AssertPETSc
+    (
+        PCShellSetApply
+        (
+            pc,
+            [](PC p, Vec x, Vec y) -> PetscErrorCode
+            {
+                void* ctx = nullptr;
+                PetscCall(PCShellGetContext(p, &ctx));
+                const compactCoefficientSolver& s =
+                    *static_cast<const compactCoefficientSolver*>(ctx);
+                const PetscScalar* xa = nullptr;
+                PetscScalar* ya = nullptr;
+                PetscCall(VecGetArrayRead(x, &xa));
+                PetscCall(VecGetArray(y, &ya));
+                s.blockJacobi(xa, ya);
+                PetscCall(VecRestoreArray(y, &ya));
+                PetscCall(VecRestoreArrayRead(x, &xa));
+                return PETSC_SUCCESS;
+            }
+        )
+    );
+}
 #endif
 
 
@@ -668,7 +760,8 @@ void Foam::compactCoefficientSolver::factorise()
         Info<< "    " << name_ << " coefficient matrix: " << size()
             << " unknowns (" << nCells_ << " cells x " << nCoeff_
             << "), " << matrixNonZeros() << " non-zeros, PETSc solve "
-            << "(SeqBAIJ block size " << nCoeff_ << ", matrix + "
+            << "(" << (symmetricStorage_ ? "SeqSBAIJ" : "SeqBAIJ")
+            << " block size " << nCoeff_ << ", matrix + "
             << "preconditioner + work vectors " << storageBytes()/1048576.0
             << " MB; KSP options prefix compact_" << name_ << "_coeff_, "
             << "tolerance " << tolerance_ << " on the true unpreconditioned "
@@ -1212,6 +1305,24 @@ void Foam::compactCoefficientSolver::addPetscBlock
 )
 {
 #ifdef USE_PETSC
+    if (symmetricStorage_)
+    {
+        if (rowCell > colCell)
+        {
+            // lower triangle: not stored (its transpose is)
+            return;
+        }
+        if (rowCell == colCell)
+        {
+            const size_t nn = size_t(nCoeff_)*size_t(nCoeff_);
+            double* D = systemPtr_->diagChol.data() + size_t(rowCell)*nn;
+            for (size_t k = 0; k < nn; ++k)
+            {
+                D[k] += block[k];
+            }
+        }
+    }
+
     const PetscInt row = rowCell;
     const PetscInt col = colCell;
     AssertPETSc
@@ -1290,6 +1401,50 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     AssertPETSc(KSPSetNormType(sys.ksp, KSP_NORM_UNPRECONDITIONED));
     AssertPETSc(KSPSetInitialGuessNonzero(sys.ksp, PETSC_FALSE));
     AssertPETSc(KSPSetFromOptions(sys.ksp));
+
+    if (symmetricStorage_)
+    {
+        // Cholesky factor of every diagonal block, in place (each is SPD,
+        // being a diagonal block of an SPD matrix), then the shell PC
+        const label n = nCoeff_;
+        for (label cellI = 0; cellI < nCells_; ++cellI)
+        {
+            double* L = sys.diagChol.data() + size_t(cellI)*size_t(n*n);
+            for (label j = 0; j < n; ++j)
+            {
+                double d = L[j*n + j];
+                for (label k = 0; k < j; ++k)
+                {
+                    d -= L[j*n + k]*L[j*n + k];
+                }
+                if (!(d > 0))
+                {
+                    FatalErrorInFunction
+                        << "Diagonal block of cell " << cellI << " of the "
+                        << name_ << " coefficient matrix is not positive "
+                        << "definite" << abort(FatalError);
+                }
+                L[j*n + j] = std::sqrt(d);
+                for (label i = j + 1; i < n; ++i)
+                {
+                    double v = L[i*n + j];
+                    for (label k = 0; k < j; ++k)
+                    {
+                        v -= L[i*n + k]*L[j*n + k];
+                    }
+                    L[i*n + j] = v/L[j*n + j];
+                }
+            }
+            for (label i = 0; i < n; ++i)
+            {
+                for (label j = i + 1; j < n; ++j)
+                {
+                    L[i*n + j] = 0;
+                }
+            }
+        }
+        setBlockJacobiPC(sys.ksp);
+    }
 
     // tolerance and maxIter are those of compactCoefficientSolver (set per
     // solve, solvePetsc); the residual norm must be the unpreconditioned one

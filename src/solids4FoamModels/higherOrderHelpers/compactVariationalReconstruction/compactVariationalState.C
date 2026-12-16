@@ -1350,7 +1350,8 @@ Foam::compactVariationalState::compactVariationalState
             (
                 preconditionerCoeffSolverPtr_->petscMatrix(),
                 nComponents_,
-                ERef_/FRef_
+                ERef_/FRef_,
+                &preconditionerCoeffSolverPtr_()
             );
 
             Info<< "compactPreconditioner: coefficient block from the "

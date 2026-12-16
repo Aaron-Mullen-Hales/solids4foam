@@ -67,6 +67,8 @@ SourceFiles
 namespace Foam
 {
 
+class compactCoefficientSolver;
+
 class compactMixedPreconditioner
 {
     // Private data
@@ -105,6 +107,10 @@ class compactMixedPreconditioner
         Mat Ascalar_;
         label nComponents_;
         scalar coeffScale_;
+
+        //- The solver owning Ascalar_ when it is stored symmetric (SBAIJ):
+        //  it gives the cell-block Jacobi preconditioner of compact_cc_
+        const compactCoefficientSolver* scalarSolver_;
 
         //- Work vectors of the scalar solves
         Vec sr_, sy_;
@@ -169,7 +175,8 @@ public:
         (
             Mat A,
             const label nComponents,
-            const scalar scale
+            const scalar scale,
+            const compactCoefficientSolver* solver = nullptr
         );
 
         //- (Re-)build the sub-matrices and inner solvers from the PC's

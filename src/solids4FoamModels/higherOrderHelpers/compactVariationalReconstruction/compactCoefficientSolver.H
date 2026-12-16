@@ -122,7 +122,7 @@ SourceFiles
 #include "dictionary.H"
 #include <memory>
 #ifdef USE_PETSC
-    #include <petscmat.h>
+    #include <petscksp.h>
 #endif
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
@@ -176,6 +176,13 @@ class compactCoefficientSolver
 
         //- PETSc KSP solve (method petsc)
         const bool petsc_;
+
+        //- Method petsc with storage symmetric: A stored as SeqSBAIJ (the
+        //  diagonal blocks and the upper-triangular face blocks only,
+        //  about 57 % of SeqBAIJ on hexahedra) with the cell-block Jacobi
+        //  preconditioner as a shell (Cholesky factors of the diagonal
+        //  blocks; PETSc's pbjacobi does not support SBAIJ)
+        const bool symmetricStorage_;
 
         //- Iterative solve: relative residual tolerance and iteration limit
         const scalar tolerance_;
@@ -287,6 +294,18 @@ public:
         //  for the coefficient block of its block preconditioner
         //  (compactPreconditioner { coefficientBlock scalar; })
         Mat petscMatrix() const;
+
+        //- Storage symmetric (SeqSBAIJ) of method petsc
+        bool symmetricStorage() const
+        {
+            return symmetricStorage_;
+        }
+
+        //- Set the preconditioner of ksp (a KSP on petscMatrix() or a
+        //  matrix of the same layout) to the cell-block Jacobi of A: a
+        //  shell applying the Cholesky factors of the diagonal blocks.
+        //  Storage symmetric only, after factorise()
+        void setBlockJacobiPC(KSP ksp) const;
 #endif
 
         //- Apply the assembled matrix, result = A c (for checks)
