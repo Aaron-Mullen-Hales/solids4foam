@@ -26,6 +26,7 @@ results/:
 import csv
 import math
 import os
+import sys
 from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent.parent
@@ -72,6 +73,10 @@ def main():
                         cols = cols or list(r.keys())
                         r["run_dir"] = str(d.relative_to(WORK))
                         r["source"] = "this benchmark"
+                        if not r.get("cpu_s"):      # run.csv from before the cpu_s column
+                            sys.path.insert(0, str(BENCH / "tools"))
+                            from parse_run import execution_time
+                            r["cpu_s"] = execution_time(d)
                     elif (a.reuse_laptop and (m, mesh, N, str(p)) in laptop
                           and str(laptop[(m, mesh, N, str(p))]["cells"]) == str(cells.get((mesh, N)))):
                         L = laptop[(m, mesh, N, str(p))]
@@ -91,7 +96,10 @@ def main():
                                  verified="no: " + status, cells=cells.get((mesh, N), ""),
                                  run_dir="", source="")
                     rows.append(r)
-    cols = (cols or ["method", "mesh", "N", "p", "status", "verified", "cells"] + NORMS) + ["source", "run_dir"]
+    cols = (cols or ["method", "mesh", "N", "p", "status", "verified", "cells"] + NORMS)
+    if "cpu_s" not in cols:
+        cols.insert(cols.index("wall_s") + 1 if "wall_s" in cols else len(cols), "cpu_s")
+    cols += ["source", "run_dir"]
     with open(RES / "benchmark_runs.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         w.writeheader()

@@ -68,6 +68,33 @@ column marks those rows.
 
 `RESULTS_DIR` moves `results/` elsewhere.
 
+### Predictor
+
+The upstream k-exact and MLS dictionaries use `predictor yes`: each load step
+starts from a linear extrapolation of the displacement. The compact variants
+use `predictor no`, because the compact code does not support it.
+
+`PREDICTOR=no tools/run_one.sh ...` (or `run_series.sh`) runs any method
+without the predictor, so every method has the same solver settings.
+
+On the laptop, N <= 20:
+
+- With matched settings, all four methods took 16 Newton iterations, and
+  their Krylov counts were within about 15 %.
+- The k-exact/MLS norms were unchanged (1.5e-11).
+- k-exact/MLS took 10-20 % more time.
+
+`command.txt` records the predictor used.
+
+### Time
+
+`run.csv` has two times:
+
+- `wall_s`: wall time in whole seconds, including the process start-up.
+- `cpu_s`: the solver's CPU time, i.e. the last OpenFOAM `ExecutionTime`.
+
+The time-vs-error plots use `cpu_s`.
+
 To run without Slurm, use `tools/run_series.sh <method> <p> ["hex tet"] ["N list"]`
 or `tools/run_one.sh <method> <mesh> <N> <p>`.
 

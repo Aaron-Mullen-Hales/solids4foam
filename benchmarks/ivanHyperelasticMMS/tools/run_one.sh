@@ -35,6 +35,14 @@ sed "s/POLYNOMIAL_ORDER/$p/" "$BENCH/methods/$method/solidProperties" > "$dir/co
 cp "$BENCH/methods/$method/fvSolution" "$dir/system/fvSolution"
 cp -R "$meshDir/constant/polyMesh" "$dir/constant/"
 grep -q "polynomialOrder *$p;" "$dir/constant/solidProperties" || { echo "polynomialOrder not set" >&2; exit 2; }
+# PREDICTOR=no|yes overrides the method's "predictor" entry (the upstream
+# k-exact/MLS dictionaries use yes; compact does not support it and uses no),
+# e.g. to compare every method with the same solver settings
+if [ -n "${PREDICTOR:-}" ]; then
+    sed -i.bak -E "s/^( *predictor +)(yes|no);/\1$PREDICTOR;/" "$dir/constant/solidProperties"
+    rm -f "$dir/constant/solidProperties.bak"
+    grep -qE "^ *predictor +$PREDICTOR;" "$dir/constant/solidProperties" || { echo "predictor not set" >&2; exit 2; }
+fi
 
 cpu=$( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p'; sysctl -n machdep.cpu.brand_string 2>/dev/null) | head -1)
 rev=$(git -C "$SOLIDS4FOAM_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -45,6 +53,7 @@ mods=$(git -C "$SOLIDS4FOAM_DIR" status --porcelain --untracked-files=no 2>/dev/
     echo "OpenFOAM: ${WM_PROJECT_VERSION:-?}; PETSc: ${PETSC_DIR:-?} ${PETSC_ARCH:-}"
     echo "library: $MMS_LIB_DIR"
     echo "mesh: $meshDir"
+    echo "predictor: $(sed -n -E 's/^ *predictor +(yes|no);.*/\1/p' "$dir/constant/solidProperties")${PREDICTOR:+ (PREDICTOR=$PREDICTOR override)}"
     echo "host: $(hostname); cpu: ${cpu:-?}; slurm job: ${SLURM_JOB_ID:-none} (cpus ${SLURM_CPUS_PER_TASK:-?}, mem ${SLURM_MEM_PER_NODE:-?} MB)"
     echo "threads: OMP_NUM_THREADS=${OMP_NUM_THREADS:-unset} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-unset} MKL_NUM_THREADS=${MKL_NUM_THREADS:-unset}"
     echo "command: solids4Foam   (serial: no mpirun, no decomposePar)"
