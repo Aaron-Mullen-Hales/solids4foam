@@ -9,7 +9,7 @@ meshes, serially, with the same solver settings**:
 |------------|-----------------------------------------------------|-------------------------------|
 | `compact1` | compact variational, coefficients as outer unknowns (coupled)  | `methods/compact1/` |
 | `compact2` | compact variational, coefficients eliminated (one coefficient solve per residual) | `methods/compact2/` |
-| `compact2_fast` | Compact 2 with the fast settings: ILU(1) coefficient preconditioner, warm start, the three components solved together (batched), predictor on. Same discrete solution as `compact2` (norms within 9e-12 on the laptop) | `methods/compact2_fast/` |
+| `compact2_fast` | Compact 2 with the fast settings: ILU(1) coefficient preconditioner, warm start, the three components solved together with own block kernels (fused), coefficient tolerance relaxed inside the outer Krylov solve (relaxTheta 1), predictor on. Same discrete solution as `compact2` (norms within 9e-12 on the laptop) | `methods/compact2_fast/` |
 | `kexact`   | k-exact least squares (upstream dictionary)          | `methods/kexact/`             |
 | `mls`      | moving least squares (upstream dictionary)           | `methods/mls/`                |
 
