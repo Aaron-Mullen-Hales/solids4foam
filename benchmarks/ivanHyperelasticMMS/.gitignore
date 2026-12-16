@@ -1,0 +1,13 @@
+# Generated on the machine that runs the benchmark: never committed
+work/
+results/
+tools/env.sh
+slurm/logs/
+__pycache__/
+*.pyc
+slurm/smoke.sh
+src/lnInclude/
+src/Make/linux*/
+src/Make/darwin*/
+src/*/Make/linux*/
+src/*/Make/darwin*/
