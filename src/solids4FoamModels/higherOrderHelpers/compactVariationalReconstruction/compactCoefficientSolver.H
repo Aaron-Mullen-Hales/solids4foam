@@ -188,6 +188,14 @@ class compactCoefficientSolver
         const scalar tolerance_;
         const label maxIter_;
 
+        //- method petsc: start each solve from the previous solution of
+        //  the same component (warmStart yes) instead of from zero. The
+        //  stopping test (|A c + R(0)| <= tolerance |R(0)|) is unchanged
+        const bool warmStart_;
+
+        //- Component of the solve in progress (for warmStart)
+        mutable label currentComponent_;
+
         //- Iterative solve: total and largest number of iterations per solve
         mutable label nIterations_;
         mutable label maxIterations_;

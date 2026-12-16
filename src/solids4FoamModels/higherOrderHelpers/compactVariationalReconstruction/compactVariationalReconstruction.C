@@ -1140,11 +1140,10 @@ void compactVariationalReconstruction::reconstructionResidual
 }
 
 
-void compactVariationalReconstruction::reconstructionResidual
+autoPtr<PtrList<CompactListList<vector>>>
+compactVariationalReconstruction::displacementBoundaryValues
 (
-    const volVectorField& displacement,
-    const List<vectorField>& coefficients,
-    List<vectorField>& result
+    const volVectorField& displacement
 ) const
 {
     const CompactListList<point>& points =
@@ -1224,13 +1223,155 @@ void compactVariationalReconstruction::reconstructionResidual
         }
     }
 
+    return tBoundaryValues;
+}
+
+
+void compactVariationalReconstruction::reconstructionResidual
+(
+    const volVectorField& displacement,
+    const List<vectorField>& coefficients,
+    List<vectorField>& result
+) const
+{
+    autoPtr<PtrList<CompactListList<vector>>> tBoundaryValues =
+        displacementBoundaryValues(displacement);
+
     reconstructionResidual
     (
         displacement.primitiveField(),
         coefficients,
-        boundaryValues,
+        tBoundaryValues(),
         result
     );
+}
+
+
+void compactVariationalReconstruction::calcZeroResidualWeights() const
+{
+    const label nFaces = mesh_.nInternalFaces();
+    zeroResidualWeightsPPtr_.reset(new scalarField(nFaces*nCoefficients_, 0.0));
+    zeroResidualWeightsNPtr_.reset(new scalarField(nFaces*nCoefficients_, 0.0));
+    scalarField& wP = zeroResidualWeightsPPtr_();
+    scalarField& wN = zeroResidualWeightsNPtr_();
+
+    const CompactListList<point>& points =
+        variationalQuadrature_.faceQuadPoints();
+    const CompactListList<scalar>& weights =
+        variationalQuadrature_.faceQuadWeights();
+    const labelUList& owner = mesh_.owner();
+    const labelUList& neighbour = mesh_.neighbour();
+    const vectorField& centres = mesh_.C();
+
+    for (label faceI = 0; faceI < nFaces; ++faceI)
+    {
+        const label cellP = owner[faceI];
+        const label cellN = neighbour[faceI];
+        const scalar d = mag(centres[cellN] - centres[cellP]);
+
+        forAll(points[faceI], qI)
+        {
+            const basisList phiP = basisValues(cellP, points[faceI][qI]);
+            const basisList phiN = basisValues(cellN, points[faceI][qI]);
+            const scalar scale = functionalFaceScale(weights[faceI][qI], d);
+
+            for (label coeffI = 0; coeffI < nCoefficients_; ++coeffI)
+            {
+                wP[faceI*nCoefficients_ + coeffI] += scale*phiP[coeffI];
+                wN[faceI*nCoefficients_ + coeffI] += scale*phiN[coeffI];
+            }
+        }
+    }
+}
+
+
+void compactVariationalReconstruction::reconstructionResidualAtZero
+(
+    const volVectorField& displacement,
+    List<vectorField>& result
+) const
+{
+    if (!zeroResidualWeightsPPtr_.valid())
+    {
+        calcZeroResidualWeights();
+    }
+    const scalarField& wP = zeroResidualWeightsPPtr_();
+    const scalarField& wN = zeroResidualWeightsNPtr_();
+
+    const vectorField& cellAverages = displacement.primitiveField();
+    result.setSize(nCoefficients_);
+    forAll(result, coeffI)
+    {
+        result[coeffI].setSize(mesh_.nCells());
+        result[coeffI] = vector::zero;
+    }
+
+    // Internal faces: R_k(P) += wP_k (D_P - D_N), R_k(N) -= wN_k (D_P - D_N)
+    const labelUList& owner = mesh_.owner();
+    const labelUList& neighbour = mesh_.neighbour();
+    for (label faceI = 0; faceI < mesh_.nInternalFaces(); ++faceI)
+    {
+        const label cellP = owner[faceI];
+        const label cellN = neighbour[faceI];
+        const vector jump = cellAverages[cellP] - cellAverages[cellN];
+        const label offset = faceI*nCoefficients_;
+
+        for (label coeffI = 0; coeffI < nCoefficients_; ++coeffI)
+        {
+            result[coeffI][cellP] += wP[offset + coeffI]*jump;
+            result[coeffI][cellN] -= wN[offset + coeffI]*jump;
+        }
+    }
+
+    // Boundary faces with prescribed values: as reconstructionResidualImpl
+    // with zero coefficients
+    autoPtr<PtrList<CompactListList<vector>>> tBoundaryValues =
+        displacementBoundaryValues(displacement);
+    const PtrList<CompactListList<vector>>& boundaryValues = tBoundaryValues();
+
+    const CompactListList<point>& points =
+        variationalQuadrature_.faceQuadPoints();
+    const CompactListList<scalar>& weights =
+        variationalQuadrature_.faceQuadWeights();
+    const vectorField& centres = mesh_.C();
+    const vectorField& faceCentres = mesh_.faceCentres();
+
+    forAll(mesh_.boundary(), patchI)
+    {
+        if
+        (
+            isA<emptyFvPatch>(mesh_.boundary()[patchI])
+         || !boundaryValues.set(patchI)
+        )
+        {
+            continue;
+        }
+
+        const labelUList& faceCells = mesh_.boundary()[patchI].faceCells();
+        const label start = mesh_.boundaryMesh()[patchI].start();
+        const CompactListList<vector>& patchValues = boundaryValues[patchI];
+
+        forAll(faceCells, patchFaceI)
+        {
+            const label faceI = start + patchFaceI;
+            const label cellP = faceCells[patchFaceI];
+            const scalar d = mag(faceCentres[faceI] - centres[cellP]);
+
+            forAll(points[faceI], qI)
+            {
+                const basisList phi = basisValues(cellP, points[faceI][qI]);
+                const vector jump =
+                    cellAverages[cellP] - patchValues[patchFaceI][qI];
+                const scalar scale =
+                    functionalFaceScale(weights[faceI][qI], d);
+
+                for (label coeffI = 0; coeffI < nCoefficients_; ++coeffI)
+                {
+                    result[coeffI][cellP] += scale*jump*phi[coeffI];
+                }
+            }
+        }
+    }
 }
 
 

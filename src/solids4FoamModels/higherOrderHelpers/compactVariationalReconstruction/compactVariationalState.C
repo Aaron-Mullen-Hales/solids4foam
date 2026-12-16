@@ -978,13 +978,42 @@ void Foam::compactVariationalState::solveCoefficients
         displacementCoeffs_[coeffI] = vector::zero;
     }
 
+    // R_a(0) from the face weights of the value jumps (with zero
+    // coefficients the normal-derivative jump terms vanish); checked once
+    // against the general residual implementation
     List<vectorField> Ra0;
-    displacementReconstruction().reconstructionResidual
-    (
-        D,
-        displacementCoeffs_,
-        Ra0
-    );
+    displacementReconstruction().reconstructionResidualAtZero(D, Ra0);
+
+    // (the first call with a non-zero R(0); at D = 0 both are zero)
+    static bool checked = false;
+    if (!checked)
+    {
+        List<vectorField> RaRef;
+        displacementReconstruction().reconstructionResidual
+        (
+            D,
+            displacementCoeffs_,
+            RaRef
+        );
+        scalar diff = 0, ref = 0;
+        forAll(Ra0, coeffI)
+        {
+            diff += gSum(magSqr(Ra0[coeffI] - RaRef[coeffI]));
+            ref += gSum(magSqr(RaRef[coeffI]));
+        }
+        checked = ref > 0;
+        const scalar relative = ref > 0 ? sqrt(diff/ref) : sqrt(diff);
+        Info<< "Compact coefficient elimination: R(0) from the face weights "
+            << "vs the general residual, relative difference " << relative
+            << endl;
+        if (relative > 1e-10)
+        {
+            FatalErrorInFunction
+                << "R(0) from the face weights differs from the general "
+                << "residual by " << relative << abort(FatalError);
+        }
+    }
+
     displacementSolverPtr_->solve(Ra0, displacementCoeffs_, components_);
 
     if (!compactPressure_)
@@ -1194,10 +1223,17 @@ Foam::compactVariationalState::compactVariationalState
             << " block-diagonal preconditioner" << abort(FatalError);
     }
 
-    if (solid_.solidModelDict().lookupOrDefault<Switch>("predictor", false))
+    // Compact 2 recomputes the coefficients from the cell averages at every
+    // residual, so the displacement predictor (which only sets D) applies;
+    // Compact 1 would also need predicted coefficients
+    if
+    (
+        !eliminate_
+     && solid_.solidModelDict().lookupOrDefault<Switch>("predictor", false)
+    )
     {
         FatalErrorInFunction
-            << "predictor must be false for the static "
+            << "predictor must be false for the coupled (Compact 1) "
             << compactVariationalReconstruction::typeName
             << " formulation" << abort(FatalError);
     }

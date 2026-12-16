@@ -145,8 +145,26 @@ private:
     mutable autoPtr<CompactListList<label>> unusedFaceStencilPtr_;
     mutable autoPtr<List<CompactListList<vector>>> unusedFaceCoeffsPtr_;
 
+    //- Owner and neighbour weights of the reconstruction residual at zero
+    //  coefficients, per internal face and coefficient (face-major):
+    //      wP[f][k] = sum_q s_q phi_P,k(x_q),  wN[f][k] = sum_q s_q phi_N,k(x_q)
+    //  with s_q the functional face scale. Geometry only: computed once, on
+    //  first use (reconstructionResidualAtZero)
+    mutable autoPtr<scalarField> zeroResidualWeightsPPtr_;
+    mutable autoPtr<scalarField> zeroResidualWeightsNPtr_;
+
     //- Fill exponents_ for polynomialOrder_
     void generateExponents();
+
+    //- Calculate zeroResidualWeightsPPtr_ and zeroResidualWeightsNPtr_
+    void calcZeroResidualWeights() const;
+
+    //- Prescribed displacement values at the face quadrature points of
+    //  every patch (unset entries: patches without prescribed values)
+    autoPtr<PtrList<CompactListList<vector>>> displacementBoundaryValues
+    (
+        const volVectorField& displacement
+    ) const;
 
     //- Calculate cell half-widths and dimensionless moments
     void calculateCellGeometry() const;
@@ -402,6 +420,19 @@ public:
     (
         const volVectorField& displacement,
         const List<vectorField>& coefficients,
+        List<vectorField>& result
+    ) const;
+
+    //- The residual of reconstructionResidual(displacement, c, result) at
+    //  c = 0, i.e. R(0) of the eliminated coefficient solve. With zero
+    //  coefficients only the value jump of the internal faces is non-zero,
+    //  so R(0) is the cell-average differences times the face weights of
+    //  zeroResidualWeights (no normal-derivative basis rows); the boundary
+    //  faces are evaluated as in reconstructionResidual. The same equations
+    //  as reconstructionResidual, summed in a different order
+    void reconstructionResidualAtZero
+    (
+        const volVectorField& displacement,
         List<vectorField>& result
     ) const;
 

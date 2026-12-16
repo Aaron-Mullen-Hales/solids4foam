@@ -87,6 +87,9 @@ struct Foam::compactCoefficientSolver::linearSystem
     Vec r = nullptr;
     Vec dx = nullptr;
 
+    //- Previous solution of each component (warmStart)
+    std::vector<Vec> warm;
+
     ~linearSystem()
     {
         PetscBool finalised = PETSC_FALSE;
@@ -99,6 +102,10 @@ struct Foam::compactCoefficientSolver::linearSystem
             if (x) VecDestroy(&x);
             if (r) VecDestroy(&r);
             if (dx) VecDestroy(&dx);
+            for (Vec& w : warm)
+            {
+                if (w) VecDestroy(&w);
+            }
             if (options) PetscOptionsDestroy(&options);
         }
     }
@@ -186,6 +193,8 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     ),
     tolerance_(controls.lookupOrDefault<scalar>("tolerance", 1e-14)),
     maxIter_(controls.lookupOrDefault<label>("maxIter", 1000)),
+    warmStart_(petsc_ && controls.lookupOrDefault<Switch>("warmStart", false)),
+    currentComponent_(0),
     nIterations_(0),
     maxIterations_(0),
     nNotConverged_(0)
@@ -966,6 +975,7 @@ void Foam::compactCoefficientSolver::solve
 {
     const auto start = std::chrono::steady_clock::now();
 
+    currentComponent_ = 0;
     const scalar relative = solveComponent(r, c);
     maxRelativeResidual_ = max(maxRelativeResidual_, relative);
 
@@ -1002,6 +1012,7 @@ void Foam::compactCoefficientSolver::solve
             rc[coeffI] = r[coeffI].component(cmpt);
         }
 
+        currentComponent_ = cmpt;
         const scalar relative = solveComponent(rc, cc);
         maxRelativeResidual_ = max(maxRelativeResidual_, relative);
 
@@ -1402,7 +1413,16 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     AssertPETSc(KSPSetInitialGuessNonzero(sys.ksp, PETSC_FALSE));
     AssertPETSc(KSPSetFromOptions(sys.ksp));
 
-    if (symmetricStorage_)
+    // With symmetric storage the default point-block Jacobi is replaced by
+    // the shell below (pbjacobi does not support SBAIJ); a PC chosen in the
+    // options (e.g. -compact_<name>_coeff_pc_type cholesky) is kept
+    PCType optionsPcType;
+    AssertPETSc(PCGetType(pc, &optionsPcType));
+    const bool shellBlockJacobi =
+        symmetricStorage_
+     && std::string(optionsPcType) == std::string(PCPBJACOBI);
+
+    if (shellBlockJacobi)
     {
         // Cholesky factor of every diagonal block, in place (each is SPD,
         // being a diagonal block of an SPD matrix), then the shell PC
@@ -1472,7 +1492,9 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     AssertPETSc(PCGetType(pc, &pcType));
     Info<< "    " << name_ << " coefficient solve: PETSc KSP " << kspType
         << ", PC " << pcType << ", norm " << KSPNormTypes[normType]
-        << ", prefix " << prefix << endl;
+        << ", prefix " << prefix
+        << (warmStart_ ? ", warm start (previous solution)" : ", from zero")
+        << endl;
 #endif
 }
 
@@ -1492,6 +1514,27 @@ Foam::scalar Foam::compactCoefficientSolver::solvePetsc
     {
         return 0;
     }
+
+    // Warm start: the previous solution of this component as the initial
+    // guess (the stopping test below is absolute, tolerance*|b|, so it is
+    // the same test as from zero)
+    Vec warmVec = nullptr;
+    if (warmStart_)
+    {
+        linearSystem& wsys = *systemPtr_;
+        if (label(wsys.warm.size()) <= currentComponent_)
+        {
+            wsys.warm.resize(currentComponent_ + 1, nullptr);
+        }
+        if (!wsys.warm[currentComponent_])
+        {
+            AssertPETSc(VecDuplicate(sys.b, &wsys.warm[currentComponent_]));
+            AssertPETSc(VecSet(wsys.warm[currentComponent_], 0.0));
+        }
+        warmVec = wsys.warm[currentComponent_];
+        AssertPETSc(VecCopy(warmVec, sys.x));
+    }
+    AssertPETSc(KSPSetInitialGuessNonzero(sys.ksp, warmVec ? PETSC_TRUE : PETSC_FALSE));
 
     // From zero: |b - A x| <= tolerance |b| on the unpreconditioned
     // residual (absolute tolerance tolerance*|b|, so the same test applies
@@ -1519,6 +1562,7 @@ Foam::scalar Foam::compactCoefficientSolver::solvePetsc
         }
         else
         {
+            AssertPETSc(KSPSetInitialGuessNonzero(sys.ksp, PETSC_FALSE));
             AssertPETSc(KSPSolve(sys.ksp, sys.r, sys.dx));
             AssertPETSc(VecAXPY(sys.x, 1.0, sys.dx));
         }
@@ -1545,6 +1589,11 @@ Foam::scalar Foam::compactCoefficientSolver::solvePetsc
 
     nIterations_ += iterations;
     maxIterations_ = max(maxIterations_, iterations);
+
+    if (warmVec)
+    {
+        AssertPETSc(VecCopy(sys.x, warmVec));
+    }
 
     const scalar relative = rNorm/bNorm;
     if (rNorm > target)
