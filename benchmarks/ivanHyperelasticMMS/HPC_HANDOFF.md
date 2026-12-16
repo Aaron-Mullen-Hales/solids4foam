@@ -10,7 +10,9 @@ report.
 Run Ivan Batistić's 3-D neo-Hookean manufactured-solution case with the four
 reconstruction methods on the same meshes:
 
-- **Methods:** `compact1`, `compact2`, `kexact`, `mls`.
+- **Methods:** `compact1`, `compact2`, `compact2_fast`, `kexact`, `mls`.
+  `compact2_fast` is Compact 2 with the fast algebraic settings: the same
+  discrete solution, about 5–10× faster at p = 3.
 - **Orders:** p = 1, 2, 3.
 - **Hex meshes:** N = 5…45, generated on the cluster.
 - **Tet meshes:** N = 5…35, generated on the cluster.
@@ -34,9 +36,12 @@ haven't said, ask them which they want.
      fine) with `tools/run_series.sh`.
    - Example: `kexact` p = 1 on all meshes is one job on one core; `compact1`
      p = 2 on all meshes is another job on another core.
-   - `tools/submit_all.sh` submits the 12 series this way.
+   - `tools/submit_all.sh` submits the 15 series this way.
    - `--split` gives one job per (method, p, mesh type) if a series is too long
      for the partition's time limit. Each is still one core.
+   - If time is short, `compact2_fast` can replace `compact2`
+     (`--methods "compact1 compact2_fast kexact mls"`): `collect.py` checks the
+     two give the same norms wherever both ran.
 3. **Don't change the physics or numerics** of any method, nor change settings
    between meshes or orders. This covers:
    - `case/`, `methods/` and `mesh/`;
@@ -182,8 +187,8 @@ Check:
 
 - `results/summary.txt`: counts and every unverified case with its reason.
 - `results/checks.csv`:
-  - `compact1_vs_compact2`: the same discrete solution, so expect ≤ ~1e-9
-    relative.
+  - `compact1_vs_compact2` and `compact2_fast_vs_compact2`: the same
+    discrete solution, so expect ≤ ~1e-9 relative.
   - `hpc_vs_laptop`: expect ≤ ~1e-8.
   - Report anything larger.
 - `results/observed_orders.csv`: rates between successive meshes.
