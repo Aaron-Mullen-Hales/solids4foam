@@ -39,9 +39,10 @@ haven't said, ask them which they want.
    - `tools/submit_all.sh` submits the 15 series this way.
    - `--split` gives one job per (method, p, mesh type) if a series is too long
      for the partition's time limit. Each is still one core.
-   - If time is short, `compact2_fast` can replace `compact2`
-     (`--methods "compact1 compact2_fast kexact mls"`): `collect.py` checks the
-     two give the same norms wherever both ran.
+   - Always run both `compact2` and `compact2_fast`. The original keeps the
+     baseline algebraic settings: its coefficient solve uses CG with cell-block
+     Jacobi, and it runs without the predictor. The fast one shows the
+     optimised cost. `collect.py` checks that the two give the same norms.
 3. **Don't change the physics or numerics** of any method, nor change settings
    between meshes or orders. This covers:
    - `case/`, `methods/` and `mesh/`;
