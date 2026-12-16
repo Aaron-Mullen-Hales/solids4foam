@@ -39,7 +39,7 @@ ifdef PETSC_DIR
         include $(GENERAL_RULES)/mpi-rules
     endif
     VERSION_SPECIFIC_INC += \
-        $(PINC) -I$(PETSC_DIR)/include -I$(PETSC_DIR)/$(PETSC_ARCH)/include \
+        $(PINC) -I$(PETSC_DIR) -I$(PETSC_DIR)/include -I$(PETSC_DIR)/$(PETSC_ARCH)/include \
         -DUSE_PETSC
     VERSION_SPECIFIC_LIBS += -L$(PETSC_DIR)/$(PETSC_ARCH)/lib -lpetsc
 endif

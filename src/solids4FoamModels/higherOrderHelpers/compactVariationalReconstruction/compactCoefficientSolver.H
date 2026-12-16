@@ -199,6 +199,32 @@ class compactCoefficientSolver
         //  (compactCoefficientSolver { batched yes; }; full storage only)
         const bool batched_;
 
+        //- PETSc method: batched solve with own kernels (fused yes): the
+        //  matrix and the ILU(k) factor computed by PETSc are copied into a
+        //  padded block layout and applied to the three components at once;
+        //  the factor may be kept in single precision (factorPrecision
+        //  single). Same iteration and stopping test as the batched solve
+        const bool fused_;
+        const bool fusedSingle_;
+
+        //- Relaxed tolerance for the solves inside the outer Krylov solve
+        //  (relaxPerturbed yes): there the residual is evaluated at a
+        //  perturbed state u + h v for a matrix-free product J v, and the
+        //  error allowed in J v grows as the outer residual falls (inexact
+        //  Krylov). The tolerance is multiplied by
+        //      min(relaxMax, max(1, relaxTheta/eta)),
+        //  eta = outer residual / initial outer residual. Residuals at the
+        //  Newton iterates (outside the Krylov solve) keep the tolerance
+        const bool relaxPerturbed_;
+        const scalar relaxTheta_;
+        const scalar relaxMax_;
+
+        //- Fused solve: time in the products with A, the preconditioner and
+        //  the vector updates
+        mutable scalar fusedSpmmSeconds_;
+        mutable scalar fusedPcSeconds_;
+        mutable scalar fusedVectorSeconds_;
+
         //- Component of the solve in progress (for warmStart)
         mutable label currentComponent_;
 
@@ -259,6 +285,17 @@ class compactCoefficientSolver
         //  relative true residual
         scalar solvePetsc(const label component) const;
 
+        //- Set up the fused solve (after the KSP set-up)
+        void setUpFused() const;
+
+        //- Fused solve of the given components (fused_)
+        void solveFused
+        (
+            const List<vectorField>& r,
+            List<vectorField>& c,
+            const labelList& components
+        ) const;
+
         //- Batched PETSc solve of the given components (batched_)
         void solvePetscBatched
         (
@@ -275,6 +312,18 @@ class compactCoefficientSolver
 
 
 public:
+
+    // Outer Krylov state, for relaxPerturbed (set by the hooks below)
+
+        //- True while the outer KSP is solving
+        static bool outerKrylovActive;
+
+        //- Outer residual norm relative to its initial value
+        static double outerKrylovRelative;
+
+        //- Install pre/post-solve hooks and a monitor on the outer KSP
+        //  (once per KSP)
+        static void installOuterKrylovHooks(void* outerKsp);
 
     // Constructors
 
@@ -418,6 +467,33 @@ public:
         label nNotConverged() const
         {
             return nNotConverged_;
+        }
+
+        //- Fused solve: whether used, and time in A products, the
+        //  preconditioner and the vector updates
+        bool fused() const
+        {
+            return fused_;
+        }
+
+        bool relaxPerturbed() const
+        {
+            return relaxPerturbed_;
+        }
+
+        scalar fusedSpmmSeconds() const
+        {
+            return fusedSpmmSeconds_;
+        }
+
+        scalar fusedPcSeconds() const
+        {
+            return fusedPcSeconds_;
+        }
+
+        scalar fusedVectorSeconds() const
+        {
+            return fusedVectorSeconds_;
         }
 
         //- Bytes held by the matrix and its factor or preconditioner

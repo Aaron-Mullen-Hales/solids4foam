@@ -25,6 +25,13 @@ License
 #include <Eigen/SparseCholesky>
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
+#include "compactBlockKernels.H"
+#ifdef USE_PETSC
+// PETSc private layout of SeqBAIJ (and of its ILU factor), for the fused
+// solve: needs -I$(PETSC_DIR) (Make/options)
+#include "src/mat/impls/baij/seq/baij.h"
+#endif
 #include <vector>
 
 #ifdef USE_PETSC
@@ -89,6 +96,13 @@ struct Foam::compactCoefficientSolver::linearSystem
 
     //- Previous solution of each component (warmStart)
     std::vector<Vec> warm;
+
+    //- Fused solve (fused): A and the ILU factor in padded block layout,
+    //  block CSR indices, work vectors [cell][rhs][BP]
+    std::vector<std::int64_t> ai, aj, fi, fj, fd;
+    std::vector<double> aVal, fValD;
+    std::vector<float> fValF;
+    std::vector<double> X, B, R, Z, P, AP;
 
     //- Batched solve (batched): one column per component
     Mat Xb = nullptr, Bb = nullptr, Rb = nullptr, Zb = nullptr, Pb = nullptr,
@@ -208,6 +222,21 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
         petsc_ && !symmetricStorage_
      && controls.lookupOrDefault<Switch>("batched", false)
     ),
+    fused_
+    (
+        petsc_ && !symmetricStorage_
+     && controls.lookupOrDefault<Switch>("fused", false)
+    ),
+    fusedSingle_
+    (
+        controls.lookupOrDefault<word>("factorPrecision", "double") == "single"
+    ),
+    relaxPerturbed_(controls.lookupOrDefault<Switch>("relaxPerturbed", false)),
+    relaxTheta_(controls.lookupOrDefault<scalar>("relaxTheta", 0.1)),
+    relaxMax_(controls.lookupOrDefault<scalar>("relaxMax", 1e4)),
+    fusedSpmmSeconds_(0),
+    fusedPcSeconds_(0),
+    fusedVectorSeconds_(0),
     currentComponent_(0),
     nIterations_(0),
     maxIterations_(0),
@@ -1018,6 +1047,12 @@ void Foam::compactCoefficientSolver::solve
     }
 
 #ifdef USE_PETSC
+    if (fused_ && components.size() > 1 && components.size() <= 3)
+    {
+        solveFused(r, c, components);
+        solveSeconds_ += secondsSince(start);
+        return;
+    }
     if (batched_ && components.size() > 1)
     {
         solvePetscBatched(r, c, components);
@@ -1377,6 +1412,21 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     AssertPETSc(MatSetOption(sys.pA, MAT_SYMMETRIC, PETSC_TRUE));
     AssertPETSc(MatSetOption(sys.pA, MAT_SYMMETRY_ETERNAL, PETSC_TRUE));
 
+    // Optional dump of the coefficient matrix (PETSc binary), for offline
+    // preconditioner studies: COMPACT_COEFF_DUMP=<file>
+    if (const char* dump = std::getenv("COMPACT_COEFF_DUMP"))
+    {
+        PetscViewer viewer;
+        AssertPETSc
+        (
+            PetscViewerBinaryOpen(PETSC_COMM_SELF, dump, FILE_MODE_WRITE, &viewer)
+        );
+        AssertPETSc(MatView(sys.pA, viewer));
+        AssertPETSc(PetscViewerDestroy(&viewer));
+        Info<< "    " << name_ << " coefficient matrix written to " << dump
+            << endl;
+    }
+
     // Options of this KSP: its own database, filled from the options of
     // the outer solve (fvSolution solvers/D options when solver petsc, else
     // the optionsFile) and from compactCoefficientSolver/petscOptions. Only
@@ -1509,6 +1559,11 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     // Preconditioner set-up once (pbjacobi inverts the diagonal blocks)
     AssertPETSc(KSPSetUp(sys.ksp));
 
+    if (fused_)
+    {
+        setUpFused();
+    }
+
     KSPType kspType;
     PCType pcType;
     AssertPETSc(KSPGetType(sys.ksp, &kspType));
@@ -1518,7 +1573,547 @@ void Foam::compactCoefficientSolver::setUpPetsc()
         << ", prefix " << prefix
         << (warmStart_ ? ", warm start (previous solution)" : ", from zero")
         << (batched_ ? ", components batched (one matrix-matrix product per iteration)" : "")
+        << (fused_ ? (fusedSingle_ ? ", fused kernels (factor in single precision)" : ", fused kernels") : "")
         << endl;
+#endif
+}
+
+
+bool Foam::compactCoefficientSolver::outerKrylovActive = false;
+double Foam::compactCoefficientSolver::outerKrylovRelative = 1.0;
+
+#ifdef USE_PETSC
+namespace
+{
+    double outerKrylovInitial = 0;
+
+    PetscErrorCode outerPreSolve(KSP, Vec, Vec, void*)
+    {
+        Foam::compactCoefficientSolver::outerKrylovActive = true;
+        Foam::compactCoefficientSolver::outerKrylovRelative = 1.0;
+        outerKrylovInitial = 0;
+        return PETSC_SUCCESS;
+    }
+
+    PetscErrorCode outerPostSolve(KSP, Vec, Vec, void*)
+    {
+        Foam::compactCoefficientSolver::outerKrylovActive = false;
+        Foam::compactCoefficientSolver::outerKrylovRelative = 1.0;
+        return PETSC_SUCCESS;
+    }
+
+    PetscErrorCode outerMonitor(KSP, PetscInt it, PetscReal rnorm, void*)
+    {
+        if (it == 0 || outerKrylovInitial <= 0)
+        {
+            outerKrylovInitial = rnorm;
+        }
+        Foam::compactCoefficientSolver::outerKrylovRelative =
+            outerKrylovInitial > 0 ? rnorm/outerKrylovInitial : 1.0;
+        return PETSC_SUCCESS;
+    }
+}
+#endif
+
+
+void Foam::compactCoefficientSolver::installOuterKrylovHooks(void* outerKsp)
+{
+#ifdef USE_PETSC
+    static KSP installed = nullptr;
+    KSP ksp = static_cast<KSP>(outerKsp);
+    if (ksp && ksp != installed)
+    {
+        AssertPETSc(KSPSetPreSolve(ksp, outerPreSolve, nullptr));
+        AssertPETSc(KSPSetPostSolve(ksp, outerPostSolve, nullptr));
+        AssertPETSc(KSPMonitorSet(ksp, outerMonitor, nullptr, nullptr));
+        installed = ksp;
+        Info<< "    compact coefficient solve: relaxed tolerance inside "
+            << "the outer Krylov solve (hooks on the outer KSP)" << endl;
+    }
+#endif
+}
+
+
+void Foam::compactCoefficientSolver::setUpFused() const
+{
+#ifdef USE_PETSC
+    // Copy A and the ILU(k) factor computed by the PC into the padded block
+    // layout of compactBlockKernels, then release the PC's factor (it is
+    // rebuilt by PETSc only if a single-component solve ever needs it)
+    linearSystem& sys = *systemPtr_;
+    const int bs = nCoeff_;
+    const int bp = compactBlockKernels::padded(bs);
+    const std::size_t bb = std::size_t(bp)*bs;
+
+    PC pc;
+    AssertPETSc(KSPGetPC(sys.ksp, &pc));
+    PCType pcType;
+    AssertPETSc(PCGetType(pc, &pcType));
+    if (std::string(pcType) != std::string(PCILU))
+    {
+        FatalErrorInFunction
+            << "compactCoefficientSolver fused yes needs the ILU "
+            << "preconditioner (compact_" << name_ << "_coeff_pc_type ilu); "
+            << "the options give " << pcType << abort(FatalError);
+    }
+    Mat F;
+    AssertPETSc(PCFactorGetMatrix(pc, &F));
+    const Mat_SeqBAIJ* fa = static_cast<const Mat_SeqBAIJ*>(F->data);
+    PetscBool rowId = PETSC_FALSE, colId = PETSC_FALSE;
+    AssertPETSc(ISIdentity(fa->row, &rowId));
+    AssertPETSc(ISIdentity(fa->col, &colId));
+    if (!rowId || !colId || F->rmap->bs != bs)
+    {
+        FatalErrorInFunction
+            << "compactCoefficientSolver fused yes needs the natural ordering "
+            << "(compact_" << name_ << "_coeff_pc_factor_mat_ordering_type "
+            << "natural) and block size " << bs << abort(FatalError);
+    }
+
+    auto copyBlocks = [&](const MatScalar* src, std::size_t nBlocks, auto& dst)
+    {
+        dst.assign(nBlocks*bb, 0);
+        for (std::size_t k = 0; k < nBlocks; ++k)
+        {
+            for (int q = 0; q < bs; ++q)
+            {
+                for (int r = 0; r < bs; ++r)
+                {
+                    dst[k*bb + q*bp + r] = src[(k*bs + q)*bs + r];
+                }
+            }
+        }
+    };
+
+    const PetscInt n = fa->mbs;
+    const std::size_t nF = std::size_t(fa->diag[0]) + 1;
+    sys.fi.assign(fa->i, fa->i + n + 1);
+    sys.fj.assign(fa->j, fa->j + nF);
+    sys.fd.assign(fa->diag, fa->diag + n + 1);
+    if (fusedSingle_)
+    {
+        copyBlocks(fa->a, nF, sys.fValF);
+    }
+    else
+    {
+        copyBlocks(fa->a, nF, sys.fValD);
+    }
+
+    const Mat_SeqBAIJ* aa = static_cast<const Mat_SeqBAIJ*>(sys.pA->data);
+    const std::size_t nA = std::size_t(aa->i[n]);
+    sys.ai.assign(aa->i, aa->i + n + 1);
+    sys.aj.assign(aa->j, aa->j + nA);
+    copyBlocks(aa->a, nA, sys.aVal);
+
+    const std::size_t nv = std::size_t(n)*3*bp;
+    for (auto* v : {&sys.X, &sys.B, &sys.R, &sys.Z, &sys.P, &sys.AP})
+    {
+        v->assign(nv, 0.0);
+    }
+
+    AssertPETSc(PCReset(pc));
+
+    Info<< "    " << name_ << " coefficient solve, fused kernels: blocks "
+        << bs << " (padded " << bp << "), A " << nA << " blocks, ILU factor "
+        << nF << " blocks (" << scalar(nF)/nA << " x A) in "
+        << (fusedSingle_ ? "single" : "double") << " precision, "
+        << (nA*bb*8.0 + nF*bb*(fusedSingle_ ? 4.0 : 8.0) + 6.0*nv*8)/1048576.0
+        << " MB" << endl;
+#endif
+}
+
+
+namespace
+{
+
+// Dispatch of the fused kernels on the block size
+template<class T>
+void fusedMultiply
+(
+    int bs, std::int64_t n, const std::int64_t* ai, const std::int64_t* aj,
+    const T* a, const double* x, double* y
+)
+{
+    using namespace Foam::compactBlockKernels;
+    switch (bs)
+    {
+        case 3: multiply<3, T>(n, ai, aj, a, x, y); break;
+        case 9: multiply<9, T>(n, ai, aj, a, x, y); break;
+        case 19: multiply<19, T>(n, ai, aj, a, x, y); break;
+        case 34: multiply<34, T>(n, ai, aj, a, x, y); break;
+        default:
+            FatalErrorInFunction
+                << "fused kernels: no instance for block size " << bs
+                << Foam::abort(Foam::FatalError);
+    }
+}
+
+template<class T>
+void fusedLuSolve
+(
+    int bs, std::int64_t n, const std::int64_t* fi, const std::int64_t* fj,
+    const std::int64_t* fd, const T* f, double* x
+)
+{
+    using namespace Foam::compactBlockKernels;
+    switch (bs)
+    {
+        case 3: luSolve<3, T>(n, fi, fj, fd, f, x); break;
+        case 9: luSolve<9, T>(n, fi, fj, fd, f, x); break;
+        case 19: luSolve<19, T>(n, fi, fj, fd, f, x); break;
+        case 34: luSolve<34, T>(n, fi, fj, fd, f, x); break;
+        default:
+            FatalErrorInFunction
+                << "fused kernels: no instance for block size " << bs
+                << Foam::abort(Foam::FatalError);
+    }
+}
+
+} // End anonymous namespace
+
+
+void Foam::compactCoefficientSolver::solveFused
+(
+    const List<vectorField>& r,
+    List<vectorField>& c,
+    const labelList& components
+) const
+{
+#ifdef USE_PETSC
+    // Preconditioned conjugate gradients for the components at once, as in
+    // solvePetscBatched (absolute tolerance tolerance*|b| on the
+    // unpreconditioned residual, true residual recomputed at the end of
+    // each round, at most three rounds), with own kernels: one product with
+    // A and one ILU solve per iteration for all components
+    linearSystem& sys = *systemPtr_;
+    const int nc = components.size();
+    const int bs = nCoeff_;
+    const int bp = compactBlockKernels::padded(bs);
+    const int w = 3*bp;
+    const std::int64_t n = nCells_;
+    const std::size_t nv = std::size_t(n)*w;
+
+    double* X = sys.X.data();
+    double* B = sys.B.data();
+    double* R = sys.R.data();
+    double* Z = sys.Z.data();
+    double* P = sys.P.data();
+    double* AP = sys.AP.data();
+
+    auto now = []() { return std::chrono::steady_clock::now(); };
+    auto since = [](const std::chrono::steady_clock::time_point& t0)
+    {
+        return std::chrono::duration<double>
+        (
+            std::chrono::steady_clock::now() - t0
+        ).count();
+    };
+
+    auto spmm = [&](const double* x, double* y)
+    {
+        const auto t0 = now();
+        fusedMultiply<double>
+        (
+            bs, n, sys.ai.data(), sys.aj.data(), sys.aVal.data(), x, y
+        );
+        fusedSpmmSeconds_ += since(t0);
+    };
+    auto precondition = [&](const double* rr, double* zz)
+    {
+        const auto t0 = now();
+        std::copy(rr, rr + nv, zz);
+        if (fusedSingle_)
+        {
+            fusedLuSolve<float>
+            (
+                bs, n, sys.fi.data(), sys.fj.data(), sys.fd.data(),
+                sys.fValF.data(), zz
+            );
+        }
+        else
+        {
+            fusedLuSolve<double>
+            (
+                bs, n, sys.fi.data(), sys.fj.data(), sys.fd.data(),
+                sys.fValD.data(), zz
+            );
+        }
+        fusedPcSeconds_ += since(t0);
+    };
+
+    // Right-hand sides b = -r and initial guesses (warm start or zero)
+    {
+        const auto t0 = now();
+        std::fill(B, B + nv, 0.0);
+        std::fill(X, X + nv, 0.0);
+        for (int j = 0; j < nc; ++j)
+        {
+            const direction cmpt = components[j];
+            for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+            {
+                const vectorField& rc = r[coeffI];
+                for (label cellI = 0; cellI < nCells_; ++cellI)
+                {
+                    B[cellI*w + j*bp + coeffI] = -rc[cellI][cmpt];
+                }
+            }
+            if (warmStart_)
+            {
+                if (label(sys.warm.size()) <= label(cmpt))
+                {
+                    sys.warm.resize(cmpt + 1, nullptr);
+                }
+                if (sys.warm[cmpt])
+                {
+                    const PetscScalar* wv = nullptr;
+                    AssertPETSc(VecGetArrayRead(sys.warm[cmpt], &wv));
+                    for (label cellI = 0; cellI < nCells_; ++cellI)
+                    {
+                        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+                        {
+                            X[cellI*w + j*bp + coeffI] =
+                                wv[index(cellI, coeffI)];
+                        }
+                    }
+                    AssertPETSc(VecRestoreArrayRead(sys.warm[cmpt], &wv));
+                }
+            }
+        }
+        fusedVectorSeconds_ += since(t0);
+    }
+
+    // Column-wise reductions over the [cell][rhs][bp] layout
+    auto dots = [&](const double* u, const double* v, double out[3])
+    {
+        out[0] = out[1] = out[2] = 0;
+        for (std::int64_t i = 0; i < n; ++i)
+        {
+            const double* ui = u + i*w;
+            const double* vi = v + i*w;
+            for (int j = 0; j < 3; ++j)
+            {
+                double s = 0;
+                for (int k = 0; k < bp; ++k)
+                {
+                    s += ui[j*bp + k]*vi[j*bp + k];
+                }
+                out[j] += s;
+            }
+        }
+    };
+
+    double bNorm[3], target[3], rNorm[3], rz[3], tmp[3];
+    label its[3] = {0, 0, 0};
+    bool active[3] = {false, false, false};
+
+    // Relaxation inside the outer Krylov solve (relaxPerturbed)
+    scalar relax = 1;
+    if (relaxPerturbed_ && outerKrylovActive)
+    {
+        relax = min
+        (
+            relaxMax_,
+            max(scalar(1), relaxTheta_/max(outerKrylovRelative, 1e-300))
+        );
+    }
+
+    dots(B, B, tmp);
+    for (int j = 0; j < 3; ++j)
+    {
+        bNorm[j] = std::sqrt(tmp[j]);
+        target[j] = relax*tolerance_*bNorm[j];
+    }
+
+    auto trueResidual = [&]()
+    {
+        spmm(X, AP);
+        const auto t0 = now();
+        for (std::size_t k = 0; k < nv; ++k)
+        {
+            R[k] = B[k] - AP[k];
+        }
+        dots(R, R, tmp);
+        for (int j = 0; j < 3; ++j)
+        {
+            rNorm[j] = std::sqrt(tmp[j]);
+        }
+        fusedVectorSeconds_ += since(t0);
+    };
+
+    trueResidual();
+
+    for (label round = 0; round < 3; ++round)
+    {
+        bool any = false;
+        for (int j = 0; j < nc; ++j)
+        {
+            active[j] =
+                bNorm[j] > 0 && rNorm[j] > target[j] && its[j] < maxIter_;
+            any = any || active[j];
+        }
+        if (!any)
+        {
+            break;
+        }
+
+        precondition(R, Z);
+        {
+            const auto t0 = now();
+            dots(R, Z, rz);
+            for (std::int64_t i = 0; i < n; ++i)
+            {
+                for (int j = 0; j < 3; ++j)
+                {
+                    double* pi = P + i*w + j*bp;
+                    const double* zi = Z + i*w + j*bp;
+                    for (int k = 0; k < bp; ++k)
+                    {
+                        pi[k] = active[j] ? zi[k] : 0.0;
+                    }
+                }
+            }
+            fusedVectorSeconds_ += since(t0);
+        }
+
+        while (any)
+        {
+            spmm(P, AP);
+
+            const auto t0 = now();
+            double pAp[3], alpha[3] = {0, 0, 0};
+            dots(P, AP, pAp);
+            for (int j = 0; j < nc; ++j)
+            {
+                if (active[j])
+                {
+                    alpha[j] = rz[j]/pAp[j];
+                }
+            }
+            for (std::int64_t i = 0; i < n; ++i)
+            {
+                for (int j = 0; j < nc; ++j)
+                {
+                    if (!active[j])
+                    {
+                        continue;
+                    }
+                    const std::size_t o = i*w + j*bp;
+                    for (int k = 0; k < bp; ++k)
+                    {
+                        X[o + k] += alpha[j]*P[o + k];
+                        R[o + k] -= alpha[j]*AP[o + k];
+                    }
+                }
+            }
+            dots(R, R, tmp);
+            fusedVectorSeconds_ += since(t0);
+
+            any = false;
+            bool stillActive[3] = {false, false, false};
+            for (int j = 0; j < nc; ++j)
+            {
+                if (!active[j])
+                {
+                    continue;
+                }
+                rNorm[j] = std::sqrt(tmp[j]);
+                ++its[j];
+                stillActive[j] = rNorm[j] > target[j] && its[j] < maxIter_;
+                any = any || stillActive[j];
+            }
+            if (!any)
+            {
+                break;
+            }
+
+            precondition(R, Z);
+
+            const auto t1 = now();
+            double rzNew[3];
+            dots(R, Z, rzNew);
+            for (std::int64_t i = 0; i < n; ++i)
+            {
+                for (int j = 0; j < 3; ++j)
+                {
+                    double* pi = P + i*w + j*bp;
+                    const double* zi = Z + i*w + j*bp;
+                    if (j < nc && stillActive[j])
+                    {
+                        const double beta = rzNew[j]/rz[j];
+                        for (int k = 0; k < bp; ++k)
+                        {
+                            pi[k] = zi[k] + beta*pi[k];
+                        }
+                    }
+                    else
+                    {
+                        for (int k = 0; k < bp; ++k)
+                        {
+                            pi[k] = 0;
+                        }
+                    }
+                }
+            }
+            for (int j = 0; j < nc; ++j)
+            {
+                if (stillActive[j])
+                {
+                    rz[j] = rzNew[j];
+                }
+                active[j] = stillActive[j];
+            }
+            fusedVectorSeconds_ += since(t1);
+        }
+
+        trueResidual();
+    }
+
+    // Solutions, warm-start copies and statistics
+    c.setSize(nCoeff_);
+    forAll(c, coeffI)
+    {
+        c[coeffI].setSize(nCells_);
+        c[coeffI] = vector::zero;
+    }
+    for (int j = 0; j < nc; ++j)
+    {
+        const direction cmpt = components[j];
+        for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+        {
+            vectorField& cc = c[coeffI];
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                cc[cellI][cmpt] = X[cellI*w + j*bp + coeffI];
+            }
+        }
+        if (warmStart_)
+        {
+            if (!sys.warm[cmpt])
+            {
+                AssertPETSc(VecDuplicate(sys.b, &sys.warm[cmpt]));
+            }
+            PetscScalar* wv = nullptr;
+            AssertPETSc(VecGetArray(sys.warm[cmpt], &wv));
+            for (label cellI = 0; cellI < nCells_; ++cellI)
+            {
+                for (label coeffI = 0; coeffI < nCoeff_; ++coeffI)
+                {
+                    wv[index(cellI, coeffI)] = X[cellI*w + j*bp + coeffI];
+                }
+            }
+            AssertPETSc(VecRestoreArray(sys.warm[cmpt], &wv));
+        }
+
+        nIterations_ += its[j];
+        maxIterations_ = max(maxIterations_, its[j]);
+        const scalar relative = bNorm[j] > 0 ? rNorm[j]/bNorm[j] : 0;
+        maxRelativeResidual_ = max(maxRelativeResidual_, relative);
+        if (bNorm[j] > 0 && rNorm[j] > target[j])
+        {
+            ++nNotConverged_;
+        }
+        ++nSolves_;
+    }
 #endif
 }
 

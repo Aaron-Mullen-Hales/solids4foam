@@ -82,6 +82,15 @@ nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
         // the three displacement components solved together: one
         // matrix-matrix product with the shared Hessian per CG iteration
         batched   yes;
+        // own block kernels (one product with A and one ILU solve per CG
+        // iteration for the three components)
+        fused     yes;
+        // inside the outer Krylov solve (matrix-free products J v), the
+        // tolerance is multiplied by min(relaxMax, max(1, relaxTheta/eta)),
+        // eta = relative outer Krylov residual (inexact Krylov); residuals
+        // at the Newton iterates keep the full tolerance
+        relaxPerturbed yes;
+        relaxTheta 1;
         warmStart yes;
     }
 }

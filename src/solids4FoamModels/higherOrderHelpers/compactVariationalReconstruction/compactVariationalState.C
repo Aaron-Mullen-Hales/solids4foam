@@ -1014,6 +1014,18 @@ void Foam::compactVariationalState::solveCoefficients
         }
     }
 
+#ifdef USE_PETSC
+    if (displacementSolverPtr_->relaxPerturbed())
+    {
+        SNES snes = const_cast<foamPetscSnesHelper&>(petsc_).snes();
+        if (snes)
+        {
+            KSP ksp = nullptr;
+            SNESGetKSP(snes, &ksp);
+            compactCoefficientSolver::installOuterKrylovHooks(ksp);
+        }
+    }
+#endif
     displacementSolverPtr_->solve(Ra0, displacementCoeffs_, components_);
 
     if (!compactPressure_)
@@ -1104,6 +1116,22 @@ void Foam::compactVariationalState::report() const
             << notConverged << " solves above the tolerance";
     }
     Info<< endl;
+
+    for
+    (
+        const compactCoefficientSolver* s :
+        {displacementSolverPtr_.get(), pressureSolverPtr_.get()}
+    )
+    {
+        if (s && s->fused())
+        {
+            Info<< "Compact coefficient elimination: fused solve time in "
+                << "products with A " << s->fusedSpmmSeconds()
+                << " s, ILU solves " << s->fusedPcSeconds()
+                << " s, vector updates " << s->fusedVectorSeconds()
+                << " s" << endl;
+        }
+    }
 }
 
 
