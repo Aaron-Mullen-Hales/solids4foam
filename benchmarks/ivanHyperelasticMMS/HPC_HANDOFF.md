@@ -12,7 +12,9 @@ reconstruction methods on the same meshes:
 
 - **Methods:** `compact1`, `compact2`, `compact2_fast`, `kexact`, `mls`.
   `compact2_fast` is Compact 2 with the fast algebraic settings: the same
-  discrete solution, about 5–10× faster at p = 3.
+  discrete solution, about 5–10× faster at p = 3. These fast coefficient-solve
+  settings are the code defaults for `method petsc` (since 21 Dec 2026);
+  `methods/compact2` sets the original ones explicitly.
 - **Orders:** p = 1, 2, 3.
 - **Hex meshes:** N = 5…45, generated on the cluster.
 - **Tet meshes:** N = 5…35, generated on the cluster.

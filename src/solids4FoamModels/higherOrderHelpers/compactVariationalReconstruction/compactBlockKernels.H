@@ -62,6 +62,13 @@ constexpr int padded(const int bs)
     return (bs + 3)/4*4;
 }
 
+//- Block sizes with kernel instances (multiply, luSolve): the number of
+//  coefficients of the 3-D reconstruction of order 1 to 4
+inline bool hasKernels(const int bs)
+{
+    return bs == 3 || bs == 9 || bs == 19 || bs == 34;
+}
+
 //- acc(R0:R0+NR, c) -= sum_q V(R0:R0+NR, q) t(q, c), c = 0, 1, 2
 template<int BS, int BP, int R0, int NR, class T>
 inline void chunk

@@ -216,23 +216,27 @@ Foam::compactCoefficientSolver::compactCoefficientSolver
     ),
     tolerance_(controls.lookupOrDefault<scalar>("tolerance", 1e-14)),
     maxIter_(controls.lookupOrDefault<label>("maxIter", 1000)),
-    warmStart_(petsc_ && controls.lookupOrDefault<Switch>("warmStart", false)),
+    warmStart_(petsc_ && controls.lookupOrDefault<Switch>("warmStart", true)),
     batched_
     (
         petsc_ && !symmetricStorage_
-     && controls.lookupOrDefault<Switch>("batched", false)
+     && controls.lookupOrDefault<Switch>("batched", true)
     ),
+    fusedRequested_(controls.found("fused")),
     fused_
     (
         petsc_ && !symmetricStorage_
-     && controls.lookupOrDefault<Switch>("fused", false)
+     && controls.lookupOrDefault<Switch>("fused", true)
     ),
     fusedSingle_
     (
         controls.lookupOrDefault<word>("factorPrecision", "double") == "single"
     ),
-    relaxPerturbed_(controls.lookupOrDefault<Switch>("relaxPerturbed", false)),
-    relaxTheta_(controls.lookupOrDefault<scalar>("relaxTheta", 0.1)),
+    relaxPerturbed_
+    (
+        petsc_ && controls.lookupOrDefault<Switch>("relaxPerturbed", true)
+    ),
+    relaxTheta_(controls.lookupOrDefault<scalar>("relaxTheta", 1)),
     relaxMax_(controls.lookupOrDefault<scalar>("relaxMax", 1e4)),
     fusedSpmmSeconds_(0),
     fusedPcSeconds_(0),
@@ -1481,7 +1485,17 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     PC pc;
     AssertPETSc(KSPGetPC(sys.ksp, &pc));
     AssertPETSc(PetscObjectSetOptions((PetscObject)pc, sys.options));
-    AssertPETSc(PCSetType(pc, PCPBJACOBI));
+    // Default PC (the options may change it): block ILU(1) on full
+    // storage, point-block Jacobi on symmetric storage
+    if (symmetricStorage_)
+    {
+        AssertPETSc(PCSetType(pc, PCPBJACOBI));
+    }
+    else
+    {
+        AssertPETSc(PCSetType(pc, PCILU));
+        AssertPETSc(PCFactorSetLevels(pc, 1));
+    }
     AssertPETSc(KSPSetNormType(sys.ksp, KSP_NORM_UNPRECONDITIONED));
     AssertPETSc(KSPSetInitialGuessNonzero(sys.ksp, PETSC_FALSE));
     AssertPETSc(KSPSetFromOptions(sys.ksp));
@@ -1556,12 +1570,61 @@ void Foam::compactCoefficientSolver::setUpPetsc()
     AssertPETSc(VecDuplicate(sys.b, &sys.r));
     AssertPETSc(VecDuplicate(sys.b, &sys.dx));
 
-    // Preconditioner set-up once (pbjacobi inverts the diagonal blocks)
+    // Preconditioner set-up once (ILU(k) factorises, pbjacobi inverts the
+    // diagonal blocks)
     AssertPETSc(KSPSetUp(sys.ksp));
 
+    // The fused solve needs the ILU factor in the natural ordering and
+    // kernels for the block size. Requested in the dictionary: an error if
+    // not possible; by default: the batched solve instead. The copy of the
+    // factor is made at the first fused solve (setUpFused)
     if (fused_)
     {
-        setUpFused();
+        std::string why;
+        PCType fusedPcType;
+        AssertPETSc(PCGetType(pc, &fusedPcType));
+        if (std::string(fusedPcType) != std::string(PCILU))
+        {
+            why =
+                "needs the ILU preconditioner (compact_" + name_
+              + "_coeff_pc_type ilu); the options give " + fusedPcType;
+        }
+        else if
+        (
+            !compactBlockKernels::hasKernels(nCoeff_)
+        )
+        {
+            why =
+                "has no kernels for block size " + std::to_string(nCoeff_)
+              + " (3-D orders 1 to 4 only)";
+        }
+        else
+        {
+            Mat F;
+            AssertPETSc(PCFactorGetMatrix(pc, &F));
+            const Mat_SeqBAIJ* fa = static_cast<const Mat_SeqBAIJ*>(F->data);
+            PetscBool rowId = PETSC_FALSE, colId = PETSC_FALSE;
+            AssertPETSc(ISIdentity(fa->row, &rowId));
+            AssertPETSc(ISIdentity(fa->col, &colId));
+            if (!rowId || !colId || F->rmap->bs != nCoeff_)
+            {
+                why =
+                    "needs the natural ordering (compact_" + name_
+                  + "_coeff_pc_factor_mat_ordering_type natural)";
+            }
+        }
+        if (!why.empty())
+        {
+            if (fusedRequested_)
+            {
+                FatalErrorInFunction
+                    << "compactCoefficientSolver fused yes: the fused solve "
+                    << why.c_str() << abort(FatalError);
+            }
+            Info<< "    " << name_ << " coefficient solve: no fused kernels "
+                << "(the fused solve " << why.c_str() << ")" << endl;
+            fused_ = false;
+        }
     }
 
     KSPType kspType;
@@ -1574,6 +1637,12 @@ void Foam::compactCoefficientSolver::setUpPetsc()
         << (warmStart_ ? ", warm start (previous solution)" : ", from zero")
         << (batched_ ? ", components batched (one matrix-matrix product per iteration)" : "")
         << (fused_ ? (fusedSingle_ ? ", fused kernels (factor in single precision)" : ", fused kernels") : "")
+        << (
+               relaxPerturbed()
+             ? ", tolerance relaxed inside the outer Krylov solve (relaxTheta "
+             + std::to_string(relaxTheta_) + ")"
+             : std::string()
+           ).c_str()
         << endl;
 #endif
 }
@@ -1647,28 +1716,9 @@ void Foam::compactCoefficientSolver::setUpFused() const
 
     PC pc;
     AssertPETSc(KSPGetPC(sys.ksp, &pc));
-    PCType pcType;
-    AssertPETSc(PCGetType(pc, &pcType));
-    if (std::string(pcType) != std::string(PCILU))
-    {
-        FatalErrorInFunction
-            << "compactCoefficientSolver fused yes needs the ILU "
-            << "preconditioner (compact_" << name_ << "_coeff_pc_type ilu); "
-            << "the options give " << pcType << abort(FatalError);
-    }
     Mat F;
     AssertPETSc(PCFactorGetMatrix(pc, &F));
     const Mat_SeqBAIJ* fa = static_cast<const Mat_SeqBAIJ*>(F->data);
-    PetscBool rowId = PETSC_FALSE, colId = PETSC_FALSE;
-    AssertPETSc(ISIdentity(fa->row, &rowId));
-    AssertPETSc(ISIdentity(fa->col, &colId));
-    if (!rowId || !colId || F->rmap->bs != bs)
-    {
-        FatalErrorInFunction
-            << "compactCoefficientSolver fused yes needs the natural ordering "
-            << "(compact_" << name_ << "_coeff_pc_factor_mat_ordering_type "
-            << "natural) and block size " << bs << abort(FatalError);
-    }
 
     auto copyBlocks = [&](const MatScalar* src, std::size_t nBlocks, auto& dst)
     {
@@ -1785,6 +1835,13 @@ void Foam::compactCoefficientSolver::solveFused
     // unpreconditioned residual, true residual recomputed at the end of
     // each round, at most three rounds), with own kernels: one product with
     // A and one ILU solve per iteration for all components
+
+    // Copy of A and of the ILU factor at the first fused solve
+    if (systemPtr_->aVal.empty())
+    {
+        setUpFused();
+    }
+
     linearSystem& sys = *systemPtr_;
     const int nc = components.size();
     const int bs = nCoeff_;

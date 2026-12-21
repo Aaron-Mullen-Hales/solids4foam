@@ -48,6 +48,8 @@ solvers
             sub_pc_type                     lu;
             snes_lag_preconditioner_persists true;
             snes_lag_preconditioner         "-2";
+            // coefficient solve: PC before the fast defaults (21 Dec 2026)
+            compact_displacement_coeff_pc_type pbjacobi;
         }
     }
 }

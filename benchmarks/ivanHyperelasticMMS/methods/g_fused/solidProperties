@@ -84,6 +84,9 @@ nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
         // matrix-matrix product with the shared Hessian per CG iteration
         batched   yes;
         warmStart yes;
+        // settings before the fast defaults (21 Dec 2026), kept so that
+        // this variant reproduces its runs
+        relaxPerturbed no;
     }
 }
 

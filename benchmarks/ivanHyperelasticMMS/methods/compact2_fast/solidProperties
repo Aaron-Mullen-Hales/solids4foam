@@ -31,9 +31,13 @@ FoamFile
 //   - predictor yes (as k-exact/MLS): Compact 2 recomputes the coefficients
 //     from the cell averages at every residual, so the displacement predictor
 //     applies (Compact 1 still refuses it)
-//   - coefficient solve: CG + block ILU(0) on the SeqBAIJ Hessian, set in
-//     fvSolution (compact_displacement_coeff_pc_type ilu), warm-started from
-//     the previous solution of each component; the same true-residual test.
+//   - coefficient solve: CG + block ILU(1) on the SeqBAIJ Hessian, set in
+//     fvSolution (compact_displacement_coeff_pc_type ilu, levels 1),
+//     warm-started from the previous solution of each component, the three
+//     components together with own block kernels (fused), tolerance relaxed
+//     inside the outer Krylov solve; the same true-residual test. These are
+//     the defaults of method petsc since 21 Dec 2026 (method petsc alone
+//     gives the same), written out here so the folder states them.
 //     Lower-memory alternative (about 20 % slower): storage symmetric with
 //     pc_type icc (methods/c2sw_icc)
 

@@ -8,13 +8,13 @@ meshes, serially, with the same solver settings**:
 | method     | reconstruction                                      | dictionary                    |
 |------------|-----------------------------------------------------|-------------------------------|
 | `compact1` | compact variational, coefficients as outer unknowns (coupled)  | `methods/compact1/` |
-| `compact2` | compact variational, coefficients eliminated (one coefficient solve per residual) | `methods/compact2/` |
-| `compact2_fast` | Compact 2 with the fast settings: ILU(1) coefficient preconditioner, warm start, the three components solved together with own block kernels (fused), coefficient tolerance relaxed inside the outer Krylov solve (relaxTheta 1), predictor on. Same discrete solution as `compact2` (norms within 9e-12 on the laptop) | `methods/compact2_fast/` |
+| `compact2` | compact variational, coefficients eliminated (one coefficient solve per residual); the original settings (CG + point-block Jacobi, no warm start, components one by one, predictor off), now set explicitly in the folder since they are no longer the defaults | `methods/compact2/` |
+| `compact2_fast` | Compact 2 with the fast settings: ILU(1) coefficient preconditioner, warm start, the three components solved together with own block kernels (fused), coefficient tolerance relaxed inside the outer Krylov solve (relaxTheta 1), predictor on. Same discrete solution as `compact2` (norms within 9e-12 on the laptop). Since 21 Dec 2026 these coefficient-solve settings are the code defaults for `method petsc`; the folder still states them explicitly | `methods/compact2_fast/` |
 | `kexact`   | k-exact least squares (upstream dictionary)          | `methods/kexact/`             |
 | `mls`      | moving least squares (upstream dictionary)           | `methods/mls/`                |
 
 The matrix has 5 methods × p = 1, 2, 3 × 16 meshes (hex N = 5, 10, …, 45 from
-blockMesh; tet N = 5, 10, …, 35 from Gmsh 4.14.1, dx = 1/N) = **240 cases**. The `methods/c2*`, `f_*` and `compact2_warm` folders are single-change variants from the Compact 2 speed-up experiments; they are not part of the matrix.
+blockMesh; tet N = 5, 10, …, 35 from Gmsh 4.14.1, dx = 1/N) = **240 cases**. The `methods/c2*`, `f_*` and `compact2_warm` folders are single-change variants from the Compact 2 speed-up experiments; they are not part of the matrix (they set the settings that were defaults at the time explicitly, so they reproduce their runs).
 
 ## What is fixed
 

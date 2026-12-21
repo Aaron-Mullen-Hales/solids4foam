@@ -67,24 +67,54 @@ compactCoefficientSolver
 - `iterative`: conjugate gradients with a cell-block Jacobi preconditioner
   on block storage (one nCoeff x nCoeff block per cell and per internal
   face). Memory grows with the mesh only.
-- `petsc`: the same conjugate gradients from PETSc: KSP `cg` with PC
-  `pbjacobi` on a SeqBAIJ matrix of block size nCoeff. It stores both face
-  blocks, so it uses about 60 % more memory than `iterative`, and its
-  block kernels are faster. The KSP has its own options prefix
+- `petsc` (recommended in 3-D): conjugate gradients on a PETSc SeqBAIJ
+  matrix of block size nCoeff. The KSP has its own options prefix
   `compact_displacement_coeff_` (read from the same PETSc options as the
-  outer solve, or from `compactCoefficientSolver/petscOptions`), e.g.
+  outer solve, or from `compactCoefficientSolver/petscOptions`). Defaults
+  (since 21 Dec 2026; each can be changed in the dictionary or options):
 
   ```c++
-  compact_displacement_coeff_ksp_type   cg;
-  compact_displacement_coeff_pc_type    pbjacobi;
+  compactCoefficientSolver
+  {
+      method          petsc;
+      tolerance       1e-14;  // |A c + r| <= tolerance |r|, true residual
+      maxIter         1000;
+      warmStart       yes;    // start from the previous solution
+      batched         yes;    // the components in one CG (shared matrix)
+      fused           yes;    // own block kernels for A and the ILU factor
+      relaxPerturbed  yes;    // relaxed tolerance inside the outer Krylov
+      relaxTheta      1;      //   solve: x min(relaxMax, max(1, theta/eta))
+      relaxMax        1e4;
+  }
+  // PETSc options (fvSolution solvers/D options): PC block ILU(1)
+  compact_displacement_coeff_ksp_type          cg;
+  compact_displacement_coeff_pc_type           ilu;
+  compact_displacement_coeff_pc_factor_levels  "1";
+  ```
+
+  PETSc assembles the matrix and computes the ILU(1) factor once; with
+  `fused` the matrix and factor are then copied into a padded block layout
+  and every solve runs its own CG with block kernels for the three
+  components at once (block sizes 3, 9, 19, 34: 3-D orders 1 to 4). If
+  `fused` is not given and it is not possible (another PC, another block
+  size), the batched PETSc solve is used; `fused yes` given explicitly then
+  stops the run instead. `relaxPerturbed` acts only with `fused`, and only on
+  the residuals inside the outer Krylov solve (matrix-free products J v);
+  residuals at the Newton iterates keep `tolerance`. The settings before
+  21 Dec 2026 (CG + point-block Jacobi, from zero, one component at a time)
+  are
+
+  ```c++
+  warmStart no; batched no; fused no; relaxPerturbed no;
+  compact_displacement_coeff_pc_type pbjacobi;
   ```
 
   `tolerance` and `maxIter` are always those of the dictionary.
 
-For `iterative` and `petsc` every solve starts from zero, the true residual
-is recomputed at the end, and the solve is repeated on it if needed (at most
-twice more). With `petsc`, a solve that does not reach the tolerance stops
-the run with an error instead of returning inaccurate coefficients.
+The true residual is recomputed at the end of every `iterative` and `petsc`
+solve, and the solve is repeated on it if needed (at most twice more). With
+`petsc`, a solve that does not reach the tolerance stops the run with an
+error instead of returning inaccurate coefficients.
 
 ### Compact 1: lower-memory preconditioner
 

@@ -80,6 +80,11 @@ nonLinearGeometryTotalLagrangianTotalDisplacementCoeffs
         tolerance 1e-13;
         maxIter   2000;
         warmStart yes;
+        // settings before the fast defaults (21 Dec 2026), kept so that
+        // this variant reproduces its runs
+        batched   no;
+        fused     no;
+        relaxPerturbed no;
     }
 }
 

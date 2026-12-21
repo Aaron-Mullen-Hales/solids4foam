@@ -189,32 +189,43 @@ class compactCoefficientSolver
         const label maxIter_;
 
         //- method petsc: start each solve from the previous solution of
-        //  the same component (warmStart yes) instead of from zero. The
-        //  stopping test (|A c + R(0)| <= tolerance |R(0)|) is unchanged
+        //  the same component (warmStart, default yes) instead of from
+        //  zero. The stopping test (|A c + R(0)| <= tolerance |R(0)|) is
+        //  unchanged
         const bool warmStart_;
 
         //- PETSc method: solve the components together (one conjugate-
         //  gradient iteration for all of them, with one matrix-matrix
         //  product on the shared matrix) instead of one after the other
-        //  (compactCoefficientSolver { batched yes; }; full storage only)
+        //  (batched, default yes; full storage only)
         const bool batched_;
 
-        //- PETSc method: batched solve with own kernels (fused yes): the
-        //  matrix and the ILU(k) factor computed by PETSc are copied into a
-        //  padded block layout and applied to the three components at once;
-        //  the factor may be kept in single precision (factorPrecision
-        //  single). Same iteration and stopping test as the batched solve
-        const bool fused_;
+        //- fused given in the dictionary: then a fused solve that is not
+        //  possible stops the run instead of falling back to batched
+        const bool fusedRequested_;
+
+        //- PETSc method: batched solve with own kernels (fused, default
+        //  yes): the matrix and the ILU(k) factor computed by PETSc are
+        //  copied into a padded block layout and applied to the three
+        //  components at once; the factor may be kept in single precision
+        //  (factorPrecision single). Same iteration and stopping test as
+        //  the batched solve. Needs PC ilu with the natural ordering and a
+        //  block size with kernels (3, 9, 19, 34: the 3-D orders 1 to 4);
+        //  when the default is used and these do not hold, set to false in
+        //  setUpPetsc (the batched solve is used)
+        mutable bool fused_;
         const bool fusedSingle_;
 
         //- Relaxed tolerance for the solves inside the outer Krylov solve
-        //  (relaxPerturbed yes): there the residual is evaluated at a
-        //  perturbed state u + h v for a matrix-free product J v, and the
-        //  error allowed in J v grows as the outer residual falls (inexact
-        //  Krylov). The tolerance is multiplied by
+        //  (relaxPerturbed, default yes; fused solve only): there the
+        //  residual is evaluated at a perturbed state u + h v for a
+        //  matrix-free product J v, and the error allowed in J v grows as
+        //  the outer residual falls (inexact Krylov). The tolerance is
+        //  multiplied by
         //      min(relaxMax, max(1, relaxTheta/eta)),
-        //  eta = outer residual / initial outer residual. Residuals at the
-        //  Newton iterates (outside the Krylov solve) keep the tolerance
+        //  eta = outer residual / initial outer residual (relaxTheta
+        //  default 1, relaxMax default 1e4). Residuals at the Newton
+        //  iterates (outside the Krylov solve) keep the tolerance
         const bool relaxPerturbed_;
         const scalar relaxTheta_;
         const scalar relaxMax_;
@@ -476,9 +487,10 @@ public:
             return fused_;
         }
 
+        //- Relaxed tolerance in use (needs the fused solve)
         bool relaxPerturbed() const
         {
-            return relaxPerturbed_;
+            return relaxPerturbed_ && fused_;
         }
 
         scalar fusedSpmmSeconds() const
